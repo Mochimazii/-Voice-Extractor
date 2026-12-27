@@ -16,7 +16,9 @@ from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
-from launcher.release_manifest import REQUIRED_MODEL_FILES, RESOURCE_SHA256, RESOURCE_URL
+from launcher.app_updater import (
+    REQUIRED_MODEL_FILES, REQUIRED_PROGRAM_FILES, RESOURCE_SHA256, RESOURCE_URL, load_update_state,
+)
 from launcher.runtime_profile import (PROFILE_CU128, PROFILES, PYPI_INDEX_URLS, RuntimeProfileSpec,
     collect_cuda_dll_dirs, get_profile_spec, resolve_runtime_profile, write_runtime_profile_marker)
 
@@ -189,19 +191,13 @@ def _accepted_resource_hashes(resource: Path) -> tuple[set[str], str, str]:
     valid_hashes = {RESOURCE_SHA256.lower()} if RESOURCE_SHA256 else set()
     active_url = RESOURCE_URL
     active_sha = RESOURCE_SHA256
-    state_path = resource / 'update_state.json'
-    if state_path.is_file():
-        try:
-            state = json.loads(state_path.read_text(encoding='utf-8'))
-            if isinstance(state, dict):
-                upd_sha = str(state.get('resource_archive_sha256') or '').strip().lower()
-                if len(upd_sha) == 64:
-                    valid_hashes.add(upd_sha)
-                    active_sha = upd_sha
-                    if state.get('resource_archive_url'):
-                        active_url = str(state['resource_archive_url'])
-        except (OSError, ValueError, TypeError):
-            pass
+    state = load_update_state(resource.parent)
+    upd_sha = str(state.get('resource_archive_sha256') or '').strip().lower()
+    if len(upd_sha) == 64:
+        valid_hashes.add(upd_sha)
+        active_sha = upd_sha
+        if state.get('resource_archive_url'):
+            active_url = str(state['resource_archive_url'])
     return valid_hashes, active_url, active_sha
 
 
@@ -211,8 +207,7 @@ def program_ready(resource: Path) -> bool:
         valid_hashes, _, _ = _accepted_resource_hashes(resource)
         marker_sha = str(marker.get('sha256') or '').lower()
         return (bool(marker_sha) and marker_sha in valid_hashes
-                and (resource / 'desktop_worker.py').is_file()
-                and (resource / 'extractor/pipeline.py').is_file()
+                and all((resource / name).is_file() for name in REQUIRED_PROGRAM_FILES)
                 and all((resource / file).is_file() for file in marker['files']
                         if Path(file).as_posix() not in REQUIRED_MODEL_FILES))
     except (OSError, ValueError, KeyError, TypeError):
@@ -223,10 +218,7 @@ def portable_bundle_ready(resource: Path) -> bool:
     """Verify portable resource integrity; enforce manifest SHA-256 whenever present."""
     if (resource / 'program_manifest.json').is_file():
         return program_ready(resource)
-    return (
-        (resource / 'desktop_worker.py').is_file()
-        and (resource / 'extractor/pipeline.py').is_file()
-    )
+    return all((resource / name).is_file() for name in REQUIRED_PROGRAM_FILES)
 
 
 def copy_if_missing(source: Path, destination: Path) -> bool:
@@ -276,6 +268,43 @@ def ensure_source_dependencies(root: Path, reporter) -> None:
             copy_if_missing(source, destination)
 
 
+def _publish_program_files(resource: Path, changes: list[tuple[Path | None, Path]]) -> None:
+    # Keep recovery copies outside the auto-cleaned extraction directory.
+    backup = Path(tempfile.mkdtemp(prefix='program_backup_', dir=resource))
+    replaced = []
+    failures = []
+    try:
+        for source, target in changes:
+            if not _is_within_root(target, resource):
+                raise RuntimeError(f'运行文件路径越界：{target}')
+            saved = None
+            if target.is_file():
+                saved = backup / target.relative_to(resource)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, saved)
+            if source is None:
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(source, target)
+            replaced.append((target, saved))
+    except BaseException as error:
+        for target, saved in reversed(replaced):
+            try:
+                if saved is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(saved, target)
+            except OSError as exc:
+                failures.append(f'{target} ({exc})')
+        if failures:
+            raise RuntimeError(f'运行文件回滚受阻，备份保留在 {backup}：' + '、'.join(failures)) from error
+        raise
+    finally:
+        if not failures:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
 def ensure_program_files(root: Path, reporter) -> Path:
     if not getattr(sys, 'frozen', False):
         return Path(__file__).resolve().parents[1]
@@ -292,12 +321,7 @@ def ensure_program_files(root: Path, reporter) -> Path:
         with tempfile.TemporaryDirectory(prefix='program_', dir=resource) as directory:
             staged = Path(directory)
             extract_checked(archive, staged)
-            required = ('desktop_worker.py', 'extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
-                        'launcher/studio_backend.py', 'launcher/studio_server.py',
-                        'launcher/studio_window.py', 'launcher/desktop_settings.py',
-                        'tools/ffmpeg.exe', 'tools/ffprobe.exe', 'dependencies/uvr5/vr.py',
-                        'dependencies/eres2net/ERes2NetV2.py')
-            if not all((staged / name).is_file() for name in required):
+            if not all((staged / name).is_file() for name in REQUIRED_PROGRAM_FILES):
                 raise RuntimeError('运行文件不完整，请重新下载发布版本')
             old_files: set[str] = set()
             marker = resource / 'program_manifest.json'
@@ -306,23 +330,28 @@ def ensure_program_files(root: Path, reporter) -> Path:
                     old_files = set(json.loads(marker.read_text(encoding='utf-8')).get('files') or ())
                 except (OSError, ValueError, TypeError):
                     old_files = set()
-            files = []
-            for path in staged.rglob('*'):
-                if path.is_file():
-                    relative = path.relative_to(staged)
-                    target = resource / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(path, target)
-                    files.append(relative.as_posix())
-            for stale_rel in old_files - set(files):
-                stale_path = (resource / stale_rel).resolve()
-                if _is_within_root(stale_path, resource):
-                    stale_path.unlink(missing_ok=True)
+            files = sorted(path.relative_to(staged).as_posix() for path in staged.rglob('*')
+                           if path.is_file() and path != staged / marker.name)
+            retained = {name.casefold() for name in files}
+            retained.add(marker.name.casefold())
+            changes = [(staged / name, resource / name) for name in files]
+            for name in old_files:
+                if not isinstance(name, str):
+                    continue
+                relative = PurePosixPath(name.replace('\\', '/'))
+                key = relative.as_posix().casefold()
+                if key in retained or relative.is_absolute() or '..' in relative.parts or ':' in name:
+                    continue
+                stale = resource / relative
+                if _is_within_root(stale, resource) and stale.is_file():
+                    changes.append((None, stale))
+                    retained.add(key)
+            temporary = staged / marker.name
+            temporary.write_text(json.dumps({'sha256': target_sha, 'files': files}), encoding='utf-8')
+            changes.append((temporary, marker))
+            _publish_program_files(resource, changes)
             for pyc_dir in ('extractor/__pycache__', 'extractor/stages/__pycache__', 'extractor/nextgen/__pycache__', 'launcher/__pycache__'):
                 shutil.rmtree(resource / pyc_dir, ignore_errors=True)
-            temporary = marker.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'sha256': target_sha, 'files': files}), encoding='utf-8')
-            temporary.replace(marker)
     finally:
         archive.unlink(missing_ok=True)
     return resource

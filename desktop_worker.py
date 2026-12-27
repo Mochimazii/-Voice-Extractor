@@ -130,10 +130,10 @@ def main() -> int:
 
         resume_mode = None
         if request.get("resume_batch_dir"):
-            from extractor.stages.s07_export import archive_ready, load_batch_checkpoint, resume_archive
+            from extractor.stages.s07_export import archive_ready, recover_batch_checkpoint, resume_archive
 
             directory = Path(request["resume_batch_dir"]).resolve()
-            state, manifest = load_batch_checkpoint(directory)
+            state, manifest = recover_batch_checkpoint(directory)
             resume_mode = state.get("mode") or "single"
             if archive_ready(state):
                 for key in ("targets", "references", "target_roles", "negative_groups", "audio_tracks",

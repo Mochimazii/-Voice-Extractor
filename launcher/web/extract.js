@@ -37,6 +37,9 @@ export function initExtractView(container, ctx) {
   let roleSeq = 1;
   let negSeq = 1;
   let startingJob = false;
+  let jobStateGen = 0;
+  let jobStateReqSeq = 0;
+  let pendingPrefsWhileRunning = null;
 
   const initDiarize = store.settings.use_diarization ?? true;
   const initTarget = initDiarize ? (store.settings.use_target_extract ?? true) : false;
@@ -968,10 +971,11 @@ export function initExtractView(container, ctx) {
   // Media Probing & Reference Adding
   // ============================================================================
 
-  function addReferences(paths, { notifyEmpty = false } = {}) {
+  function addReferences(paths, { notifyEmpty = false, roleId = null } = {}) {
     const clean = (paths || []).map((p) => String(p || "").trim()).filter(Boolean);
     if (!clean.length) return 0;
-    let role = _activeRole();
+    let role = roleId ? state.roles.find((r) => r.id === roleId) || null : _activeRole();
+    if (roleId && !role) return 0;
     if (!role) {
       role = { id: `role_${roleSeq++}`, name: "角色 1", references: [] };
       state.roles.push(role);
@@ -1234,7 +1238,7 @@ export function initExtractView(container, ctx) {
   // Native OS File Drag-and-Drop Handling
   // ============================================================================
 
-  const DROP_AUDIO_RE = /\.(wav|mp3|flac|m4a|aac|ogg|wma)$/i;
+  const DROP_AUDIO_RE = /\.(wav|mp3|flac|m4a|aac|ogg|wma|opus)$/i;
   const DROP_VIDEO_RE = /\.(mp4|mkv|avi|mov|webm|m4v)$/i;
   const DROP_SUBTITLE_RE = /\.(ass|ssa|srt|vtt)$/i;
 
@@ -1319,10 +1323,18 @@ export function initExtractView(container, ctx) {
 
   function _findTargetForSubtitle(subPath, allowFallback, dropContext, { preferExplicitRow = false, isMultiSub = false } = {}) {
     const subStem = _fileStem(subPath);
-    const explicitRow =
-      preferExplicitRow && Number.isInteger(dropContext?.targetIdx) && state.targets[dropContext.targetIdx]
+    const hasExplicitTargetObj = Boolean(
+      dropContext?.explicitTarget && state.targets.includes(dropContext.explicitTarget)
+    );
+    const explicitRow = preferExplicitRow
+      ? hasExplicitTargetObj
+        ? dropContext.explicitTarget
+        : !dropContext?.explicitTargetDeleted &&
+          Number.isInteger(dropContext?.targetIdx) &&
+          state.targets[dropContext.targetIdx]
         ? state.targets[dropContext.targetIdx]
-        : null;
+        : null
+      : null;
 
     // 0. Explicitly dropped onto a specific media row: bind directly to that row first
     if (explicitRow) {
@@ -1343,11 +1355,15 @@ export function initExtractView(container, ctx) {
     const globalHit = _findStemTarget(state.targets, subStem);
     if (globalHit) return globalHit;
 
-    if (!allowFallback) return null;
+    if (!allowFallback || dropContext?.explicitTargetDeleted) return null;
 
     // 3. Fallback: dropped row, selected row, or single target
     if (explicitRow) return explicitRow;
-    if (Number.isInteger(dropContext?.targetIdx) && state.targets[dropContext.targetIdx]) {
+    if (
+      !dropContext?.explicitTargetDeleted &&
+      Number.isInteger(dropContext?.targetIdx) &&
+      state.targets[dropContext.targetIdx]
+    ) {
       return state.targets[dropContext.targetIdx];
     }
     if (state.selectedTargetPath) {
@@ -1363,9 +1379,16 @@ export function initExtractView(container, ctx) {
 
   function _bindDroppedSubtitles(subtitleFiles, dropContext, { hasDroppedMedia = false } = {}) {
     if (!subtitleFiles.length) return;
+    if (dropContext?.explicitTargetDeleted) {
+      toast.info("原拖拽目标素材已删除，已放弃绑定该字幕");
+      return;
+    }
     const bound = [];
     const unbound = [];
-    const preferExplicitRow = !hasDroppedMedia && Number.isInteger(dropContext?.targetIdx);
+    const preferExplicitRow =
+      !hasDroppedMedia &&
+      (Boolean(dropContext?.explicitTarget && state.targets.includes(dropContext.explicitTarget)) ||
+        Number.isInteger(dropContext?.targetIdx));
     const allowFallback = subtitleFiles.length === 1 || preferExplicitRow;
     const isMultiSub = subtitleFiles.length > 1;
 
@@ -1433,12 +1456,46 @@ export function initExtractView(container, ctx) {
       if (!clean.length) return;
 
       const zone = dropContext?.zone || null;
+      const capturedRoleId = zone === "references" ? _activeRole()?.id || null : null;
+      const capturedNegGroup =
+        zone === "exclusions" && Number.isInteger(dropContext?.negGroupIdx)
+          ? state.negativeGroups[dropContext.negGroupIdx] || null
+          : null;
+      const hadExplicitTargetIdx = Number.isInteger(dropContext?.targetIdx);
+      const capturedTargetObj =
+        hadExplicitTargetIdx && state.targets[dropContext.targetIdx]
+          ? state.targets[dropContext.targetIdx]
+          : null;
+      const capturedTargetPathKey = capturedTargetObj ? _normPathKey(capturedTargetObj.path) : "";
+
+      const resolveDropContextAfterAwait = () => {
+        if (!hadExplicitTargetIdx) return dropContext;
+        if (!capturedTargetObj) {
+          return { ...dropContext, targetIdx: null, explicitTarget: null, explicitTargetDeleted: true };
+        }
+        const liveTarget =
+          (state.targets.includes(capturedTargetObj) ? capturedTargetObj : null) ||
+          (capturedTargetPathKey
+            ? state.targets.find((t) => _normPathKey(t.path) === capturedTargetPathKey) || null
+            : null);
+        if (!liveTarget) {
+          return { ...dropContext, targetIdx: null, explicitTarget: null, explicitTargetDeleted: true };
+        }
+        return {
+          ...dropContext,
+          targetIdx: state.targets.indexOf(liveTarget),
+          explicitTarget: liveTarget,
+          explicitTargetDeleted: false,
+        };
+      };
+
       const hasNonStandardPath = clean.some(
         (p) => !DROP_AUDIO_RE.test(p) && !DROP_VIDEO_RE.test(p) && !DROP_SUBTITLE_RE.test(p)
       );
 
       if (hasNonStandardPath) {
         const res = await api.post("/api/media/expand-paths", { paths: clean });
+        const liveDropContext = resolveDropContextAfterAwait();
         const items = Array.isArray(res?.items) ? res.items : [];
         const dirAudioItems = [];
         const looseAudio = [];
@@ -1492,7 +1549,11 @@ export function initExtractView(container, ctx) {
           }
           if (looseAudio.length > 0) {
             handledAny = true;
-            addReferences(looseAudio, { notifyEmpty: dirAudioItems.length === 0 });
+            if (capturedRoleId && !state.roles.some((r) => r.id === capturedRoleId)) {
+              toast.info("原目标角色已被删除，已取消导入参考音频");
+            } else {
+              addReferences(looseAudio, { notifyEmpty: dirAudioItems.length === 0, roleId: capturedRoleId });
+            }
           }
           if (allVideos.length > 0) {
             handledAny = true;
@@ -1500,7 +1561,7 @@ export function initExtractView(container, ctx) {
           }
           if (allSubtitles.length > 0) {
             handledAny = true;
-            _bindDroppedSubtitles(allSubtitles, dropContext, { hasDroppedMedia: allVideos.length > 0 });
+            _bindDroppedSubtitles(allSubtitles, liveDropContext, { hasDroppedMedia: allVideos.length > 0 });
           }
           if (!handledAny) {
             if (emptyDirCount > 0) {
@@ -1534,7 +1595,14 @@ export function initExtractView(container, ctx) {
           }
           if (looseAudio.length > 0) {
             handledAny = true;
-            addExclusionFiles(looseAudio, dropContext?.negGroupIdx ?? null);
+            const liveNegIdx = capturedNegGroup
+              ? state.negativeGroups.indexOf(capturedNegGroup)
+              : null;
+            if (capturedNegGroup && liveNegIdx < 0) {
+              toast.info("原排除人物已被删除，已取消导入参考音频");
+            } else {
+              addExclusionFiles(looseAudio, liveNegIdx);
+            }
           }
           if (allVideos.length > 0) {
             handledAny = true;
@@ -1542,7 +1610,7 @@ export function initExtractView(container, ctx) {
           }
           if (allSubtitles.length > 0) {
             handledAny = true;
-            _bindDroppedSubtitles(allSubtitles, dropContext, { hasDroppedMedia: allVideos.length > 0 });
+            _bindDroppedSubtitles(allSubtitles, liveDropContext, { hasDroppedMedia: allVideos.length > 0 });
           }
           if (!handledAny) {
             if (emptyDirCount > 0) {
@@ -1562,7 +1630,7 @@ export function initExtractView(container, ctx) {
           addTargets(mediaFiles, { notify: true });
         }
         if (allSubtitles.length > 0) {
-          _bindDroppedSubtitles(allSubtitles, dropContext, { hasDroppedMedia: mediaFiles.length > 0 });
+          _bindDroppedSubtitles(allSubtitles, liveDropContext, { hasDroppedMedia: mediaFiles.length > 0 });
         }
         if (mediaFiles.length === 0 && allSubtitles.length === 0) {
           if (emptyDirCount > 0) {
@@ -1724,6 +1792,7 @@ export function initExtractView(container, ctx) {
         });
         return;
       }
+      jobStateGen += 1;
       seenEpisodeKeys.clear();
       state.job.jobId = String(res?.id || "");
       state.job.running = true;
@@ -1783,8 +1852,11 @@ export function initExtractView(container, ctx) {
   }
 
   async function syncJobState() {
+    const reqGen = jobStateGen;
+    const reqSeq = ++jobStateReqSeq;
     try {
       const data = await api.get("/api/jobs/state");
+      if (reqGen !== jobStateGen || reqSeq !== jobStateReqSeq) return;
       const nextJobId = String(data.id || "");
       const jobChanged = Boolean(nextJobId && state.job.jobId && nextJobId !== state.job.jobId);
       if (jobChanged) {
@@ -1813,13 +1885,15 @@ export function initExtractView(container, ctx) {
         typeof data.accepted_count === "number" && Number.isFinite(data.accepted_count);
       const hasSrvRejected =
         typeof data.rejected_count === "number" && Number.isFinite(data.rejected_count);
-      if (data.result && data.result.type === "complete") {
+      if (!state.job.running && data.result && data.result.type === "complete") {
         state.job.lastBatchId = data.result.batch_id || "";
         state.job.lastOutputDir = data.result.output_dir || "";
         state.job.acceptedCount = data.result.accepted_count ?? state.job.rows.length;
         state.job.rejectedCount =
           data.result.rejected_count ?? (hasSrvRejected ? data.rejected_count : 0);
       } else if (state.job.running) {
+        state.job.lastBatchId = "";
+        state.job.lastOutputDir = "";
         const syncedAccepted = hasSrvAccepted
           ? Math.max(data.accepted_count, state.job.rows.length)
           : state.job.rows.length;
@@ -1832,10 +1906,15 @@ export function initExtractView(container, ctx) {
         ) {
           state.job.rejectedCount = data.rejected_count;
         }
-      } else if (hasSrvRejected) {
-        state.job.rejectedCount = data.rejected_count;
+      } else {
+        state.job.lastBatchId = "";
+        state.job.lastOutputDir = "";
+        if (hasSrvRejected) {
+          state.job.rejectedCount = data.rejected_count;
+        }
       }
       document.getElementById("nav-extract-badge")?.classList.toggle("is-hidden", !state.job.running);
+      _flushPendingPrefsIfIdle();
       renderJobMonitor();
       renderJobRows();
       renderLogs();
@@ -1919,7 +1998,7 @@ export function initExtractView(container, ctx) {
       if (!grp) return;
       try {
         const picked = await api.post("/api/dialog/pick-files", { kind: "audio", title: `为 ${grp.name} 选择参考音频`, multiple: true });
-        if (picked && picked.length) {
+        if (picked && picked.length && state.negativeGroups.includes(grp)) {
           const seen = new Set(grp.files.map((p) => _normPathKey(p)));
           for (const p of picked) {
             const key = _normPathKey(p);
@@ -2038,15 +2117,22 @@ export function initExtractView(container, ctx) {
   });
 
   container.querySelector("#btn-add-ref").addEventListener("click", async () => {
+    const targetRoleId = _activeRole()?.id || null;
     try {
       const picked = await api.post("/api/dialog/pick-files", { kind: "audio", title: "选择目标角色参考音频", multiple: true });
-      addReferences(picked);
+      if (!picked || !picked.length) return;
+      if (targetRoleId && !state.roles.some((r) => r.id === targetRoleId)) {
+        toast.info("原目标角色已被删除，已取消导入参考音频");
+        return;
+      }
+      addReferences(picked, { roleId: targetRoleId });
     } catch (err) {
       toast.error(err.message);
     }
   });
 
   container.querySelector("#btn-add-ref-folder").addEventListener("click", async () => {
+    const targetRoleId = _activeRole()?.id || null;
     try {
       const folder = await api.post("/api/dialog/pick-folder", {
         title: "选择参考音频文件夹",
@@ -2060,17 +2146,22 @@ export function initExtractView(container, ctx) {
         toast.warn("所选文件夹内没有可用的参考音频");
         return;
       }
-      const role = _activeRole();
+      const role = targetRoleId ? state.roles.find((r) => r.id === targetRoleId) : _activeRole();
+      if (targetRoleId && !role) {
+        toast.info("原目标角色已被删除，已取消导入该目录");
+        return;
+      }
       if (role && role.references.length === 0 && /^角色\s*\d+$/.test(role.name) && item?.name) {
         role.name = item.name;
       }
-      addReferences(audioFiles, { notifyEmpty: true });
+      addReferences(audioFiles, { notifyEmpty: true, roleId: role ? role.id : null });
     } catch (err) {
       toast.error(`导入文件夹失败：${err.message}`);
     }
   });
 
   container.querySelector("#btn-paste-ref").addEventListener("click", async () => {
+    const targetRoleId = _activeRole()?.id || null;
     const raw = await modal.prompt({
       title: "粘贴参考音频路径",
       label: "每行一个本地文件路径",
@@ -2078,7 +2169,12 @@ export function initExtractView(container, ctx) {
       multiline: true,
       confirmText: "添加",
     });
-    if (raw) addReferences(parsePastedPaths(raw));
+    if (!raw) return;
+    if (targetRoleId && !state.roles.some((r) => r.id === targetRoleId)) {
+      toast.info("原目标角色已被删除，已取消导入参考音频");
+      return;
+    }
+    addReferences(parsePastedPaths(raw), { roleId: targetRoleId });
   });
 
   container.querySelector("#btn-clear-ref").addEventListener("click", () => {
@@ -2340,7 +2436,7 @@ export function initExtractView(container, ctx) {
     const paths = parsePastedPaths(text).filter((p) => /^[a-zA-Z]:[\\/]|^\\\\/.test(p));
     if (!paths.length) return;
     ev.preventDefault();
-    const audioOnly = paths.every((p) => /\.(wav|mp3|flac|m4a|aac|ogg|wma)$/i.test(p));
+    const audioOnly = paths.every((p) => DROP_AUDIO_RE.test(p));
     if (audioOnly && document.activeElement?.closest("#sec-roles")) {
       addReferences(paths);
     } else {
@@ -2353,6 +2449,10 @@ export function initExtractView(container, ctx) {
   // ============================================================================
 
   bus.on("job_progress", (ev) => {
+    if (!state.job.running) {
+      state.job.lastBatchId = "";
+      state.job.lastOutputDir = "";
+    }
     state.job.running = true;
     if (!state.job.startedAt) state.job.startedAt = Date.now() / 1000;
     state.job.progress = Number(ev.value ?? state.job.progress);
@@ -2376,8 +2476,6 @@ export function initExtractView(container, ctx) {
   bus.on("job_episode", (ev) => {
     const epKey = ev && ev.episode_index !== undefined && ev.episode_index !== null ? `ep:${ev.episode_index}` : null;
     if (epKey && seenEpisodeKeys.has(epKey)) {
-      if (ev.batch_id) state.job.lastBatchId = ev.batch_id;
-      if (ev.output_dir) state.job.lastOutputDir = ev.output_dir;
       return;
     }
     const incomingRows = Array.isArray(ev?.rows) ? ev.rows : [];
@@ -2389,8 +2487,6 @@ export function initExtractView(container, ctx) {
     if (epKey) {
       seenEpisodeKeys.add(epKey);
     }
-    if (ev?.batch_id) state.job.lastBatchId = ev.batch_id;
-    if (ev?.output_dir) state.job.lastOutputDir = ev.output_dir;
 
     if (!alreadySyncedByRows) {
       if (incomingRows.length) {
@@ -2413,6 +2509,7 @@ export function initExtractView(container, ctx) {
   });
 
   bus.on("job_complete", (ev) => {
+    jobStateGen += 1;
     seenEpisodeKeys.clear();
     state.job.running = false;
     state.job.progress = 1;
@@ -2422,9 +2519,12 @@ export function initExtractView(container, ctx) {
     }
     state.job.acceptedCount = ev.accepted_count ?? state.job.rows.length;
     state.job.rejectedCount = ev.rejected_count ?? state.job.rejectedCount;
-    state.job.lastBatchId = ev.batch_id || state.job.lastBatchId;
-    state.job.lastOutputDir = ev.output_dir || state.job.lastOutputDir;
-    state.job.logs.push(`${state.job.message} (${state.job.lastBatchId})`);
+    state.job.lastBatchId = ev.batch_id || "";
+    state.job.lastOutputDir = ev.output_dir || "";
+    state.job.logs.push(
+      state.job.lastBatchId ? `${state.job.message} (${state.job.lastBatchId})` : state.job.message
+    );
+    _flushPendingPrefsIfIdle();
     renderJobMonitor();
     renderJobRows();
     renderLogs();
@@ -2433,10 +2533,14 @@ export function initExtractView(container, ctx) {
   });
 
   bus.on("job_error", (ev) => {
+    jobStateGen += 1;
     seenEpisodeKeys.clear();
     state.job.running = false;
+    state.job.lastBatchId = "";
+    state.job.lastOutputDir = "";
     state.job.message = ev.message || "提取任务异常中断";
     state.job.logs.push(state.job.message);
+    _flushPendingPrefsIfIdle();
     renderJobMonitor();
     renderLogs();
     if (ev.cancelled) {
@@ -2453,30 +2557,48 @@ export function initExtractView(container, ctx) {
     }
   });
 
+  function _applyIncomingPrefs(prefs) {
+    if (!prefs || typeof prefs !== "object") return;
+    _syncPrefField(prefs, "use_diarization", (v) => _normBool(v, true), (nextVal) => {
+      state.options.use_diarization = nextVal;
+      if (!nextVal) {
+        state.options.use_target_extract = false;
+      }
+    });
+    _syncPrefField(prefs, "use_target_extract", (v) => _normBool(v, true), (nextVal) => {
+      state.options.use_target_extract = state.options.use_diarization ? nextVal : false;
+    });
+    _syncPrefField(prefs, "use_stt", (v) => _normBool(v, true));
+    _syncPrefField(prefs, "stt_language", _normLang);
+    _syncPrefField(prefs, "asr_model", _normAsrModel);
+    _syncPrefField(prefs, "asr_engine", _normAsrEngine);
+    _syncPrefField(prefs, "asr_model_path", _normAsrPath);
+    _syncPrefField(prefs, "use_llm_correction", (v) => Boolean(v));
+    _syncPrefField(prefs, "speaker_threshold", (v) => _normNum(v, lastSyncedPrefs.speaker_threshold));
+    _syncPrefField(prefs, "export_sample_rate", (v) => _normNum(v, lastSyncedPrefs.export_sample_rate));
+    _syncPrefField(prefs, "use_overlap_detector", (v) => _normBool(v, true));
+    _syncPrefField(prefs, "use_singing_detector", (v) => _normBool(v, true));
+    _syncPrefField(prefs, "branch_validation", (v) => _normBool(v, false));
+    _syncPrefField(prefs, "export_all_sentences", (v) => _normBool(v, false));
+    _syncPrefField(prefs, "cleanup_work", (v) => _normBool(v, false));
+  }
+
+  function _flushPendingPrefsIfIdle() {
+    if (state.job.running || !pendingPrefsWhileRunning) return;
+    const queued = pendingPrefsWhileRunning;
+    pendingPrefsWhileRunning = null;
+    _applyIncomingPrefs(queued);
+    renderParams();
+  }
+
   bus.on("settings:change", (prefs) => {
-    if (!state.job.running && prefs && typeof prefs === "object") {
-      _syncPrefField(prefs, "use_diarization", (v) => _normBool(v, true), (nextVal) => {
-        state.options.use_diarization = nextVal;
-        if (!nextVal) {
-          state.options.use_target_extract = false;
-        }
-      });
-      _syncPrefField(prefs, "use_target_extract", (v) => _normBool(v, true), (nextVal) => {
-        state.options.use_target_extract = state.options.use_diarization ? nextVal : false;
-      });
-      _syncPrefField(prefs, "use_stt", (v) => _normBool(v, true));
-      _syncPrefField(prefs, "stt_language", _normLang);
-      _syncPrefField(prefs, "asr_model", _normAsrModel);
-      _syncPrefField(prefs, "asr_engine", _normAsrEngine);
-      _syncPrefField(prefs, "asr_model_path", _normAsrPath);
-      _syncPrefField(prefs, "use_llm_correction", (v) => Boolean(v));
-      _syncPrefField(prefs, "speaker_threshold", (v) => _normNum(v, lastSyncedPrefs.speaker_threshold));
-      _syncPrefField(prefs, "export_sample_rate", (v) => _normNum(v, lastSyncedPrefs.export_sample_rate));
-      _syncPrefField(prefs, "use_overlap_detector", (v) => _normBool(v, true));
-      _syncPrefField(prefs, "use_singing_detector", (v) => _normBool(v, true));
-      _syncPrefField(prefs, "branch_validation", (v) => _normBool(v, false));
-      _syncPrefField(prefs, "export_all_sentences", (v) => _normBool(v, false));
-      _syncPrefField(prefs, "cleanup_work", (v) => _normBool(v, false));
+    if (prefs && typeof prefs === "object") {
+      if (state.job.running) {
+        pendingPrefsWhileRunning = { ...prefs };
+      } else {
+        pendingPrefsWhileRunning = null;
+        _applyIncomingPrefs(prefs);
+      }
     }
     renderParams();
   });

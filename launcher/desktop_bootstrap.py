@@ -1077,7 +1077,9 @@ def _ct2_ready(snapshot: Path, valid) -> bool:
 
 def _component_ready(spec: ComponentSpec, path: Path) -> bool:
     if spec.kind == "zip":
-        return all(_valid_file(path / name) for name in (spec.check_file, "ggml-vulkan.dll", "whisper.dll"))
+        required = (spec.check_file, "whisper-cli.exe", "ggml-vulkan.dll", "ggml.dll", "ggml-base.dll", "whisper.dll")
+        return all(_valid_file(path / name) for name in required) and any(
+            _valid_file(dll) for dll in path.glob("ggml-cpu*.dll"))
     if spec.kind == "whisper":
         snapshots = path / f"models--{spec.model_id.replace('/', '--')}" / "snapshots"
         for snapshot in snapshots.glob("*"):
@@ -1202,6 +1204,10 @@ def scan_assets(
     return assets, missing
 
 
+def _is_model_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _checked_model_path(layout, path):
     if (path in (layout.resource, layout.model, layout.models) or not path.is_relative_to(layout.resource)
             or not _is_within_root(path, layout.resource)):
@@ -1213,7 +1219,7 @@ def _checked_model_path(layout, path):
             info = parent.lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if _is_model_link(info):
             raise ValueError(f"拒绝清理符号链接或联接目录：{parent}")
     return path
 
@@ -1225,7 +1231,7 @@ def _remove_components(layout, keys, *, group=False):
     direct_folders = set()
     bundled = _read_json(layout.resource / "program_manifest.json").get("files") or ()
 
-    def add_tree(folder, key):
+    def add_tree(folder, key, *, allow_hf_blob_links=False):
         _checked_model_path(layout, folder)
         if not folder.is_dir():
             return
@@ -1233,6 +1239,16 @@ def _remove_components(layout, keys, *, group=False):
         size = 0
         while pending:
             for child in pending.pop().iterdir():
+                if allow_hf_blob_links and (folder / "snapshots") in child.parents:
+                    info = child.lstat()
+                    if _is_model_link(info):
+                        resolved = child.resolve(strict=False)
+                        if (stat.S_ISDIR(info.st_mode)
+                                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY
+                                or (folder / "blobs").resolve() not in resolved.parents
+                                or not _checked_model_path(layout, resolved).is_file()):
+                            raise ValueError(f"拒绝清理无效的 Whisper 快照链接：{child}")
+                        continue  # The regular file is counted once under blobs.
                 _checked_model_path(layout, child)
                 if child.is_dir():
                     pending.append(child)
@@ -1246,7 +1262,7 @@ def _remove_components(layout, keys, *, group=False):
         folder = _checked_model_path(layout, layout.resource / spec.relative_path)
         if spec.kind == "whisper":
             folder = folder / ("models--" + spec.model_id.replace("/", "--"))
-            add_tree(folder, spec.key)
+            add_tree(folder, spec.key, allow_hf_blob_links=True)
             for snapshot in (folder / "snapshots").glob("*"):
                 if snapshot.is_dir():
                     cache_key = resource_key("ct2-whisper-float16-v1", snapshot)
@@ -2298,7 +2314,8 @@ def inspect_installation(
         if item.get("torch") and item.get("torchaudio")
     ]
     gpu_states = [item for item in ml_states if item.get("cuda_available")]
-    selected_state = next(iter(gpu_states or ml_states), None)
+    ready_states = [item for item in gpu_states if "CUDAExecutionProvider" in (item.get("ort_providers") or ())]
+    selected_state = next(iter(ready_states or gpu_states or ml_states), None)
     any_state = next(iter(runnable_states), None)
     python = (
         Path(str(selected_state.get("candidate")))
@@ -2316,6 +2333,8 @@ def inspect_installation(
         if python is not None
         else {name: False for name in MODULE_PACKAGES}
     )
+    if gpu_states and not ready_states:
+        module_state["onnxruntime"] = False
     missing_modules = [name for name, available in module_state.items() if not available]
 
     if reporter:
@@ -2345,7 +2364,7 @@ def inspect_installation(
     python_install_required = any_python is None or (
         getattr(sys, "frozen", False) and selected_state is None
     )
-    runtime_ready = selected_state is not None and bool(selected_state.get("cuda_available"))
+    runtime_ready = bool(ready_states)
     supplementary_missing = [
         name for name in missing_modules if name not in {"torch", "torchaudio"}
     ]

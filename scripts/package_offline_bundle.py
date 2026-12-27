@@ -7,7 +7,9 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -17,11 +19,12 @@ sys.path.insert(0, str(ROOT))
 
 from launcher.app_updater import APP_VERSION
 from launcher.desktop_bootstrap import (
-    ASR_MODELS, CACHE_SCHEMA_VERSION, COMPONENTS, ComponentSpec, _component_ready, components_ready,
+    ASR_MODELS, CACHE_SCHEMA_VERSION, COMPONENTS, CREATE_NO_WINDOW, ComponentSpec, _component_ready,
+    _python_probe_environment, components_ready,
 )
 from launcher.portable_resources import sha256
 from launcher.release_manifest import REQUIRED_MODEL_FILES, RESOURCE_SHA256
-from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, inspect_installed_runtime
+from launcher.runtime_profile import PROFILE_CU118, PROFILE_CU128, PROFILES, _build_profile
 
 
 DEFAULT_INSTALL_ROOT = Path(r"X:\AboutAI\voice\提取")
@@ -60,13 +63,66 @@ class RuntimeSource:
         )
 
 
+def _probe_runtime(python: Path, extra_paths: list[Path]) -> dict:
+    modules = {spec.python_version.rsplit(".", 1)[0]: list(spec.module_packages) for spec in PROFILES.values()}
+    code = r'''
+import importlib
+import json
+from pathlib import Path
+import platform
+import sys
+
+# Embedded Python ignores PYTHONPATH and its ._pth can point to a different package tree.
+root = Path(sys.prefix).resolve()
+sys.path[:] = sys.argv[2:] + [p for p in sys.path if Path(p).resolve().is_relative_to(root)]
+version = platform.python_version()
+probe = {"version": version, "modules": [], "errors": {}, "arch_list": [], "ort_providers": []}
+for name in json.loads(sys.argv[1]).get(version.rsplit(".", 1)[0], ("torch", "torchaudio", "onnxruntime")):
+    try:
+        module = importlib.import_module(name)
+        probe["modules"].append(name)
+        if name == "torch":
+            probe.update(torch_version=str(module.__version__), cuda_build=module.version.cuda)
+            arch_list = list(module.cuda.get_arch_list())
+            if not arch_list and hasattr(getattr(module, "_C", None), "_cuda_getArchFlags"):
+                arch_list = (module._C._cuda_getArchFlags() or "").split()
+            probe["arch_list"] = arch_list
+        elif name == "onnxruntime":
+            probe["ort_providers"] = list(module.get_available_providers())
+    except Exception as exc:
+        probe["errors"][name] = str(exc)
+print(json.dumps(probe))
+'''
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-B", "-c", code, json.dumps(modules), *map(str, extra_paths)],
+            env=_python_probe_environment(extra_paths, python), creationflags=CREATE_NO_WINDOW,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"目标 Python 运行库探测超时（{exc.timeout} 秒）：{python}") from exc
+    except OSError as exc:
+        raise ValueError(f"无法运行目标 Python：{python}（{exc}）") from exc
+    if result.returncode:
+        raise ValueError(f"目标 Python 探测失败：{python}，{(result.stderr or result.stdout)[-800:]}")
+    try:
+        probe = json.loads(result.stdout.strip().splitlines()[-1])
+        if not (isinstance(probe["version"], str) and isinstance(probe["modules"], list)
+                and isinstance(probe["errors"], dict) and isinstance(probe["arch_list"], list)
+                and isinstance(probe["ort_providers"], list)):
+            raise ValueError
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        raise ValueError(f"目标 Python 未返回有效的探测结果：{python}") from exc
+    return probe
+
+
 def resolve_runtime(install_root: Path, profile: str = "auto", python_dir: Path | None = None,
                     packages_dir: Path | None = None) -> RuntimeSource:
     resource = install_root / "resource"
     python_dir = (python_dir or resource / "python").resolve()
     python = python_dir / "python.exe"
     if not python.is_file() or not python.stat().st_size:
-        raise FileNotFoundError(f"缺少文件或文件为空：{python}")
+        raise ValueError(f"目标 Python 不存在或文件为空：{python}")
     if packages_dir is None and python_dir == (resource / "python").resolve():
         if (resource / "python_packages").is_dir():
             packages_dir = resource / "python_packages"
@@ -76,13 +132,40 @@ def resolve_runtime(install_root: Path, profile: str = "auto", python_dir: Path 
             raise NotADirectoryError(f"附加 Python 依赖目录不存在：{packages_dir}")
         if python_dir.is_relative_to(packages_dir) or packages_dir.is_relative_to(python_dir):
             raise ValueError("--python-dir 与 --packages-dir 不能相同或互相包含")
-    detected = inspect_installed_runtime(install_root, python, nvidia_info={})["installed_profile"]
+    extra_paths = [packages_dir] if packages_dir is not None else []
+    vendor = resource / "vendor"
+    if vendor.is_dir():
+        extra_paths.append(vendor.resolve())
+    probe = _probe_runtime(python, extra_paths)
+    if not {"torch", "torchaudio"}.issubset(probe["modules"]):
+        details = "、".join(f"{name}（{error}）" for name, error in probe["errors"].items())
+        raise ValueError(f"目标 Python 无法加载 torch 或 torchaudio：{python}，{details}")
+    cuda_build = str(probe.get("cuda_build") or "")
+    detected = _build_profile(cuda_build, probe.get("torch_version") or "")
+    if detected not in (PROFILE_CU118, PROFILE_CU128):
+        raise ValueError(f"不支持的 PyTorch 运行库：{probe.get('torch_version')}，CUDA {cuda_build or 'CPU'}")
     if profile == "auto":
         profile = detected
-    if profile not in (PROFILE_CU118, PROFILE_CU128):
-        raise ValueError(f"无法识别受支持的运行库（{detected}）：{python_dir}，请检查环境或明确指定 --profile")
-    if detected not in (profile, "unknown"):
+    elif profile != detected:
         raise ValueError(f"--profile {profile} 与实际运行库 {detected} 不符：{python_dir}")
+    spec = PROFILES[profile]
+    if probe["version"].split(".")[:2] != spec.python_version.split(".")[:2]:
+        raise ValueError(f"{profile} 需要 Python {spec.python_version.rsplit('.', 1)[0]}，实际为 {probe['version']}")
+    if profile == PROFILE_CU118 and not cuda_build.startswith("11."):
+        raise ValueError(f"{profile} 需要 CUDA 11.x 构建，实际为 {cuda_build or 'CPU'}")
+    if profile == PROFILE_CU128:
+        version = re.fullmatch(r"12\.(\d+)(?:\.\d+)*", cuda_build)
+        if not version or int(version[1]) < 8:
+            raise ValueError(f"{profile} 需要 CUDA 12.8 或更高的 12.x 构建，实际为 {cuda_build or 'CPU'}")
+        if not any(arch in ("sm_120", "compute_120") for arch in probe.get("arch_list") or ()):
+            detail = probe["errors"].get("torch") or probe.get("arch_list") or "架构列表为空"
+            raise ValueError(f"{profile} 的 PyTorch 未检测到 sm_120 或 compute_120 支持：{detail}")
+    if "CUDAExecutionProvider" not in (probe.get("ort_providers") or ()):
+        detail = probe["errors"].get("onnxruntime") or probe.get("ort_providers") or "执行提供程序列表为空"
+        raise ValueError(f"{profile} 的 ONNX Runtime 缺少 CUDAExecutionProvider：{detail}")
+    missing = [name for name in spec.module_packages if name not in probe["modules"]]
+    if missing:
+        raise ValueError("目标 Python 无法导入必选模块：" + "、".join(missing))
     return RuntimeSource(profile, python_dir, packages_dir)
 
 
@@ -330,6 +413,39 @@ def build(install_root: Path, dist_dir: Path, output: Path, compress_level: int,
             temporary.unlink(missing_ok=True)
 
 
+def _publish_split(staged: list[Path], outputs: list[Path]) -> None:
+    # Hard links keep both old packages in place without duplicating several GB on NTFS.
+    backup = Path(tempfile.mkdtemp(dir=outputs[0].parent, prefix=".split_backup_"))
+    failures = []
+    published = []
+    try:
+        for output in outputs:
+            if output.is_file():
+                try:
+                    os.link(output, backup / output.name)
+                except OSError:
+                    shutil.copy2(output, backup / output.name)
+        for path, output in zip(staged, outputs):
+            path.replace(output)
+            published.append(output)
+    except BaseException as error:
+        for output in reversed(published):
+            saved = backup / output.name
+            try:
+                if saved.is_file():
+                    saved.replace(output)
+                else:
+                    output.unlink(missing_ok=True)
+            except OSError as exc:
+                failures.append(str(exc))
+        if failures:
+            raise OSError(f"离线包回滚受阻，原包保留在 {backup}：" + "、".join(failures)) from error
+        raise
+    finally:
+        if not failures:
+            shutil.rmtree(backup)
+
+
 def build_split(install_root: Path, dist_dir: Path, output_dir: Path, compress_level: int,
                 dry_run: bool, max_part_bytes: int, *, runtime: RuntimeSource | None = None,
                 require_all_optional: bool = False) -> None:
@@ -381,8 +497,7 @@ def build_split(install_root: Path, dist_dir: Path, output_dir: Path, compress_l
                         raise ValueError(f"双包包含重复条目：{name}")
                     seen.add(key)
         digests = [sha256(path) for path in staged]
-        for path, output in zip(staged, outputs):
-            path.replace(output)
+        _publish_split(staged, outputs)
         for index, (output, size, digest) in enumerate(zip(outputs, sizes, digests)):
             print(f"包 {index + 1} {output}\n条目数 {counts[index]:,}，ZIP 大小 {size:,} 字节"
                   f"（{size / 2**30:.3f} GiB / {size / 10**9:.3f} GB）\nSHA-256 {digest}")

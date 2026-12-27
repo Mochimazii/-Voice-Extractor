@@ -2065,6 +2065,10 @@ html.has-custom-bg .setup-container {
   background: var(--bg-elevated);
 }
 
+.vlist-row.is-inline-editing {
+  background: var(--bg-elevated);
+}
+
 .vlist-row.is-active {
   background: var(--bg-elevated);
   border-left-color: var(--accent);
@@ -2234,6 +2238,39 @@ html.has-custom-bg .setup-container {
   min-width: 0;
 }
 
+.seg-inline-edit {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--accent);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 20px;
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  user-select: text;
+}
+
+.seg-inline-edit::placeholder {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.seg-inline-edit:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+html.has-custom-bg .seg-inline-edit {
+  background: rgba(var(--bg-inset-rgb), 0.78);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
 .dec-badge {
   flex: none;
   display: inline-flex;
@@ -2309,12 +2346,13 @@ html.has-custom-bg .setup-container {
 
 .deck-title-group {
   display: flex;
-  align-items: baseline;
-  gap: 9px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
 .deck-ordinal {
+  flex: none;
   font-size: 15px;
   font-weight: 700;
   color: var(--accent);
@@ -2708,6 +2746,12 @@ html.has-custom-bg .setup-container {
   flex-wrap: wrap;
 }
 
+.wave-gesture-hint {
+  font-size: 10.5px;
+  opacity: 0.78;
+  white-space: nowrap;
+}
+
 .interval-tags {
   display: inline-flex;
   align-items: center;
@@ -2929,18 +2973,6 @@ html.has-custom-bg .setup-container {
   color: var(--accent);
 }
 
-.tool-toggle.is-active {
-  background: var(--sem-wrong-soft);
-  border-color: rgba(224, 93, 93, 0.5);
-  color: var(--sem-wrong);
-}
-
-.split-seg-btn:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: rgba(var(--accent-rgb), 0.45);
-  color: var(--accent);
-}
-
 .reset-bounds-btn.is-modified {
   background: var(--accent-soft);
   border-color: var(--accent);
@@ -2959,56 +2991,6 @@ html.has-custom-bg .setup-container {
   color: var(--accent);
   border-color: rgba(var(--accent-rgb), 0.5);
   background: rgba(var(--accent-rgb), 0.12);
-}
-
-/* Transcript editor */
-.transcript-box {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
-
-.transcript-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 20px;
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.transcript-head-right {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-}
-
-#rev-run-stt-btn {
-  height: 20px;
-  padding: 0 7px;
-  font-size: 11px;
-  line-height: 1;
-}
-
-.transcript-input {
-  width: 100%;
-  min-height: 54px;
-  max-height: 130px;
-  font-size: 14px;
-  line-height: 1.55;
-  padding: 9px 12px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-}
-
-.transcript-input:focus {
-  border-color: var(--accent);
 }
 
 .save-indicator {
@@ -5703,46 +5685,13 @@ body.is-file-dragging .console-section[data-drop-zone].is-drop-active::after {
   color: var(--sem-partial);
 }
 
-/* Review view: transcript language tag, partial full-text hint & LLM subtitle correction modal */
-.transcript-head-left {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-#rev-text-label {
-  flex: none;
-  white-space: nowrap;
-}
-
+/* Review view: segment language tag & LLM subtitle correction modal */
 .seg-lang-pill {
   flex: none;
-  padding: 0 6px;
-  font-size: 10px;
-  line-height: 16px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  line-height: 1.35;
   letter-spacing: 0.03em;
-}
-
-#rev-partial-full-hint,
-.transcript-partial-hint {
-  display: block;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  height: 20px;
-  line-height: 18px;
-  padding: 0 7px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--sem-partial);
-  background: linear-gradient(var(--sem-partial-soft), var(--sem-partial-soft)), var(--bg-panel);
-  color: var(--text-secondary);
-  font-size: 11px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .llm-correct-modal {

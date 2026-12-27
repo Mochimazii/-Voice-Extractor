@@ -17,48 +17,41 @@ from launcher.corpus_worker import (
 )
 from launcher.review_export import (export_review_zip, _audio_identity, _dataset_report, _finite,
                                     _report_markdown, _quality, save_file,
-                                    _FolderSink, _write_framework_manifests, VALID_EXPORT_FORMATS)
+                                    _folder_export, _write_framework_manifests, VALID_EXPORT_FORMATS)
 from launcher.training_material import _fade_edges, _pad_silence, write_training_manifests
+
+
+def _rms_peak(samples):
+    import numpy as np
+    from scipy.signal import resample_poly
+    if not samples.size or not np.isfinite(samples).all():
+        raise ValueError('短片段音频为空或包含非有限采样值')
+    rms = float(np.sqrt(np.mean(samples ** 2)))
+    peak = float(np.max(np.abs(resample_poly(samples, 8, 1, axis=0))))
+    return rms, peak
+
+
+def _db(value):
+    return 20 * math.log10(max(value, 1e-12))
 
 
 def _short_clip_rms_master(source, destination, target_lufs, true_peak):
     import numpy as np
     import soundfile as sf
-    from scipy.signal import resample_poly
     samples, rate = sf.read(source, dtype='float64', always_2d=True)
-    if not samples.size or not np.isfinite(samples).all():
-        raise ValueError('短片段音频为空或包含非有限采样值')
-
-    def rms(audio):
-        return float(np.sqrt(np.mean(audio ** 2)))
-
-    def peak(audio):
-        # Include inter-sample peaks, preserving all channels and the source rate.
-        return float(np.max(np.abs(resample_poly(audio, 8, 1, axis=0))))
-
-    def db(value):
-        return 20 * math.log10(max(value, 1e-12))
-
-    input_rms, input_peak = rms(samples), peak(samples)
+    input_rms, input_peak = _rms_peak(samples)
     ceiling = 10 ** (true_peak / 20)
     # Reserve PCM16 quantization headroom; limit linear gain rather than distort peaks.
     safe_peak = ceiling - 4 / 32768
     gain = min(10 ** ((target_lufs + .691) / 20) / input_rms,
                safe_peak / input_peak) if input_rms and input_peak else 1.
     sf.write(destination, np.clip(samples * gain, -safe_peak, safe_peak), rate, subtype='PCM_16')
-    output, _ = sf.read(destination, dtype='float64', always_2d=True)
-    output_peak = peak(output)
-    if output_peak > ceiling:
-        raise ValueError('短片段标准化输出未通过真峰值检查')
-    lufs = db(rms(output)) - .691
-    return {'input_lufs': db(input_rms) - .691, 'output_lufs': lufs,
-            'true_peak_dbtp': db(output_peak), 'target_lufs': target_lufs,
-            'target_true_peak_dbtp': true_peak, 'target_reached': abs(lufs - target_lufs) <= .5,
-            'method': 'short_clip_rms_fallback', 'loudness_basis': 'rms_equivalent',
-            'gain_db': db(gain), 'sample_rate': rate}
+    return {'input_lufs': _db(input_rms) - .691, 'method': 'short_clip_rms_fallback',
+            'loudness_basis': 'rms_equivalent', 'gain_db': _db(gain)}
 
 
-def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
+def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1., fade_ms=0., pad_ms=0.):
+    import numpy as np
     import soundfile as sf
     from extractor.config import FFMPEG
     if not (math.isfinite(target_lufs) and -36 <= target_lufs <= -12
@@ -67,8 +60,8 @@ def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
     info = sf.info(source)
     rate = info.samplerate
     base = f'loudnorm=I={target_lufs}:TP={true_peak}:LRA=11'
-    def run(filters, output):
-        command = [str(FFMPEG), '-hide_banner', '-nostdin', '-y', '-i', str(source),
+    def run(filters, output, audio=source):
+        command = [str(FFMPEG), '-hide_banner', '-nostdin', '-y', '-i', str(audio),
                    '-af', filters + ':print_format=json', '-ar', str(rate), *output]
         result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', errors='replace',
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=180)
@@ -81,16 +74,37 @@ def master_loudness(source, destination, *, target_lufs=-23., true_peak=-1.):
     measured = run(base, ['-f', 'null', '-'])
     names = {'measured_I': 'input_i', 'measured_TP': 'input_tp', 'measured_LRA': 'input_lra',
              'measured_thresh': 'input_thresh', 'offset': 'target_offset'}
-    if not all(math.isfinite(float(measured[key])) for key in names.values()):
-        return _short_clip_rms_master(source, destination, target_lufs, true_peak)
-    filters = base + ':linear=true' + ''.join(f':{name}={measured[key]}' for name, key in names.items())
-    result = run(filters, ['-c:a', 'pcm_s16le', str(destination)])
-    lufs, peak = float(result['output_i']), float(result['output_tp'])
-    if not math.isfinite(lufs) or not math.isfinite(peak) or peak > true_peak + .1:
-        return _short_clip_rms_master(source, destination, target_lufs, true_peak)
-    return {'input_lufs': float(measured['input_i']), 'output_lufs': lufs, 'true_peak_dbtp': peak,
-            'target_lufs': target_lufs, 'target_true_peak_dbtp': true_peak,
-            'target_reached': abs(lufs-target_lufs) <= .5, 'method': result['normalization_type'], 'sample_rate': rate}
+    audit = None
+    if all(math.isfinite(float(measured[key])) for key in names.values()):
+        filters = base + ':linear=true' + ''.join(f':{name}={measured[key]}' for name, key in names.items())
+        result = run(filters, ['-c:a', 'pcm_s16le', str(destination)])
+        lufs, peak = float(result['output_i']), float(result['output_tp'])
+        if math.isfinite(lufs) and math.isfinite(peak) and peak <= true_peak + .1:
+            audit = {'input_lufs': float(measured['input_i']), 'method': result['normalization_type']}
+    if audit is None:
+        audit = _short_clip_rms_master(source, destination, target_lufs, true_peak)
+
+    if fade_ms > 0 or pad_ms > 0:
+        samples, rate = sf.read(destination, dtype='float64', always_2d=True)
+        if fade_ms > 0:
+            _fade_edges(samples, rate, fade_ms)
+        ceiling = np.floor((10 ** (true_peak / 20) - 4 / 32768) * 32768) / 32768
+        np.clip(samples, -ceiling, ceiling, out=samples)
+        sf.write(destination, _pad_silence(samples, rate, pad_ms), rate, subtype='PCM_16')
+
+    # Measure the delivered PCM, including quantization and any post-processing.
+    final = run(base, ['-f', 'null', '-'], destination)
+    lufs, peak = float(final['input_i']), float(final['input_tp'])
+    if not math.isfinite(lufs) or not math.isfinite(peak):
+        rms, amplitude = _rms_peak(sf.read(destination, dtype='float64', always_2d=True)[0])
+        lufs, peak = _db(rms) - .691, _db(amplitude)
+        audit['loudness_basis'] = 'rms_equivalent'
+    else:
+        audit['loudness_basis'] = 'integrated_lufs'
+    if peak > true_peak + .1:
+        raise ValueError('标准化成品未通过真峰值检查')
+    return {**audit, 'output_lufs': lufs, 'true_peak_dbtp': peak, 'target_lufs': target_lufs,
+            'target_true_peak_dbtp': true_peak, 'target_reached': abs(lufs-target_lufs) <= .5, 'sample_rate': rate}
 
 
 def merge_datasets(batches, destination, *, speaker='target', language='JA', target_lufs=-23.,
@@ -98,7 +112,6 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                    export_format='standard', output_mode='zip', progress=None,
                    fade_ms: float = 20.0, pad_ms: float = 0.0):
     """Each batch contains (directory, manifest, effective reviews[, selection metadata])."""
-    import shutil
     batches = list(batches or ())
     if not batches:
         raise ValueError('请选择至少一个批次')
@@ -106,9 +119,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
         raise ValueError(f'不支持的导出格式：{export_format}')
     if output_mode not in {'zip', 'folder'}:
         raise ValueError('output_mode 必须为 zip 或 folder')
-    if output_mode == 'folder':
-        validate_export_destination(destination, (entry[0] for entry in batches))
-    import numpy as np
+    validate_export_destination(destination, (entry[0] for entry in batches), folder=output_mode == 'folder')
     import soundfile as sf
     progress = progress or (lambda _: None)
     fade_ms = max(0.0, min(200.0, float(fade_ms)))
@@ -118,7 +129,6 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
     with tempfile.TemporaryDirectory(prefix='voice_corpus_') as tmp:
         root = Path(tmp)
         package = root / 'corpus.zip'
-        folder_stage = root / 'folder_out'
 
         def _run_merge(archive):
             for index, entry in enumerate(batches):
@@ -141,6 +151,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                     sources.append({'batch_id': batch.name, 'selected': report['total_sentences'],
                                     'skipped_quality': list(report['skipped_quality']),
                                     'skipped_partial': report['skipped_partial'],
+                                    'skipped_boundary': report.get('skipped_boundary', {}),
                                     'skipped_empty_text': report['skipped_empty_text'], **selection})
                     skipped_quality.extend({'batch_id': batch.name, 'ordinal': ordinal}
                                            for ordinal in report['skipped_quality'])
@@ -152,14 +163,8 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                             duplicates.append({'batch_id': batch.name, 'ordinal': clip['ordinal']})
                             continue
                         mastered = root / 'mastered.wav'
-                        audit = master_loudness(source, mastered, target_lufs=target_lufs, true_peak=true_peak)
-                        if fade_ms > 0 or pad_ms > 0:
-                            samples, rate = sf.read(mastered, dtype='float64', always_2d=True)
-                            if fade_ms > 0:
-                                _fade_edges(samples, rate, fade_ms)
-                            ceiling = np.floor((10 ** (true_peak / 20) - 4 / 32768) * 32768) / 32768
-                            np.clip(samples, -ceiling, ceiling, out=samples)
-                            sf.write(mastered, _pad_silence(samples, rate, pad_ms), rate, subtype='PCM_16')
+                        audit = master_loudness(source, mastered, target_lufs=target_lufs, true_peak=true_peak,
+                                               fade_ms=fade_ms, pad_ms=pad_ms)
                         sentences = manifest.get('sentences') or []
                         ordinal = clip['ordinal']
                         row = (sentences[ordinal-1] if isinstance(sentences, list) and isinstance(ordinal, int)
@@ -186,6 +191,11 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                         records[-1]['curation_features'] = acoustic_dimensions(mastered,clip['text'],clip['language'])
                         archive.write(mastered, name)
                         archive.writestr(str(Path(name).with_suffix('.txt')).replace('\\', '/'), clip['text'])
+            skipped_boundary = [{'batch_id': source['batch_id'], 'ordinal': int(ordinal), 'error': error}
+                                for source in sources for ordinal, error in source['skipped_boundary'].items()]
+            if not records and skipped_boundary:
+                first = skipped_boundary[0]
+                raise ValueError(f"没有可导出的音频片段，批次「{first['batch_id']}」第 {first['ordinal']} 段{first['error']}")
             if not records:
                 raise ValueError('没有可导出的音频片段')
             stats = write_training_manifests(archive, records, speaker, gpt_sovits_list=True)
@@ -196,7 +206,7 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
                                for source in sources for ordinal in source['skipped_partial']]
             report = _dataset_report(records, {'duplicate_clips': duplicates, 'duplicate_ordinals': duplicates,
                 'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,
-                'skipped_partial': skipped_partial}, True, min_quality_grade)
+                'skipped_partial': skipped_partial, 'skipped_boundary': skipped_boundary}, True, min_quality_grade)
             report.update(batches=sources, target_lufs=target_lufs, true_peak_dbtp=true_peak,
                           export_format=export_format, fade_ms=float(fade_ms), pad_ms=float(pad_ms),
                           lufs_min=min(r['loudness']['output_lufs'] for r in records),
@@ -209,9 +219,8 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
             return stats, skipped_empty_text, report
 
         if output_mode == 'folder':
-            stats, skipped_empty_text, report = _run_merge(_FolderSink(folder_stage))
-            destination.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(folder_stage, destination, dirs_exist_ok=True)
+            with _folder_export(destination) as sink:
+                stats, skipped_empty_text, report = _run_merge(sink)
         else:
             with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
                 stats, skipped_empty_text, report = _run_merge(archive)
@@ -219,5 +228,5 @@ def merge_datasets(batches, destination, *, speaker='target', language='JA', tar
     return {**stats, 'batch_count': len(batches), 'duplicate_count': len(duplicates),
             'audio_count': len(records), 'total_audio_duration_seconds': report['total_duration_seconds'],
             'skipped_empty_text': skipped_empty_text, 'skipped_quality': skipped_quality,
-            'skipped_partial': report['skipped_partial'],
+            'skipped_partial': report['skipped_partial'], 'skipped_boundary': report['skipped_boundary'],
             'loudness_target_misses': report['loudness_target_misses']}

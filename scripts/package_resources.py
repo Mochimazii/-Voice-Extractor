@@ -70,7 +70,7 @@ def validate_model(path: Path) -> None:
     raise ValueError(f'Unsupported runtime model: {path.name}')
 
 
-def collect_files(gpt_root: Path) -> dict[str, Path]:
+def collect_files(gpt_root: Path | None) -> dict[str, Path]:
     entries: dict[str, Path] = {}
 
     def add(file: Path, name: str, source: Path) -> None:
@@ -89,7 +89,7 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
         if (ROOT / name).is_file() and runtime_file(Path(name)):
             add(ROOT / name, name, ROOT)
 
-    local_resource = next(
+    local_resource = None if gpt_root is not None else next(
         (
             cand
             for cand in (ROOT.parent / 'resource', ROOT.parent.parent / 'resource', ROOT / 'resource')
@@ -105,6 +105,7 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
         license_src = (local_resource / 'dependencies/LICENSE.GPT-SoVITS', local_resource)
         tools_root = local_resource / 'tools'
     else:
+        gpt_root = (gpt_root or Path(os.environ.get('VOICE_EXTRACT_GPT_ROOT', ROOT.parent / 'GPT-SoVITS'))).resolve()
         dep_pairs = (
             (gpt_root / 'tools/uvr5', 'dependencies/uvr5'),
             (gpt_root / 'GPT_SoVITS/eres2net', 'dependencies/eres2net'),
@@ -126,9 +127,11 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
                  'requirements-extra.txt'):
         add(ROOT / name, name, ROOT)
     add(ROOT / 'models/panns/class_labels_indices.csv', 'models/panns/class_labels_indices.csv', ROOT)
+    model_roots = (ROOT, ROOT / 'resource', ROOT.parent / 'resource', ROOT.parent.parent / 'resource')
     for name in MODEL_FILES:
-        file = ROOT / name
-        add(file, name, ROOT)
+        source = next((base for base in model_roots if (base / name).is_file()), ROOT)
+        file = source / name
+        add(file, name, source)
         validate_model(file)
     required = ('extractor/pipeline.py', 'launcher/voice_extractor_desktop.py',
                 'launcher/studio_backend.py', 'launcher/studio_server.py',
@@ -141,7 +144,7 @@ def collect_files(gpt_root: Path) -> dict[str, Path]:
     return entries
 
 
-def build(gpt_root: Path, destination: Path) -> str:
+def build(gpt_root: Path | None, destination: Path) -> str:
     entries = collect_files(gpt_root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(destination.suffix + '.part')
@@ -208,9 +211,8 @@ def build(gpt_root: Path, destination: Path) -> str:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--gpt-root', type=Path,
-                        default=Path(os.environ.get('VOICE_EXTRACT_GPT_ROOT', ROOT.parent / 'GPT-SoVITS')))
+    parser.add_argument('--gpt-root', type=Path)
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/VoiceExtractor_resources.zip')
     args = parser.parse_args()
-    digest = build(args.gpt_root.resolve(), args.output.resolve())
+    digest = build(args.gpt_root, args.output.resolve())
     print(f'{args.output}: {args.output.stat().st_size} bytes; SHA256 {digest}')

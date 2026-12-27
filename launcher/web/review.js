@@ -8,7 +8,7 @@
  * - Single-batch Dataset Export & Multi-Batch Corpus Merge Modal
  */
 
-import { WaveformDeck, hasValidKeepSegment, mergeIntervals } from "./waveform.js";
+import { WaveformDeck, computeKeepSegments, hasValidKeepSegment, mergeIntervals } from "./waveform.js";
 
 const ROW_HEIGHT = 56;
 const OVERSCAN = 6;
@@ -30,6 +30,10 @@ const REJECT_LABELS = new Set(["wrong", "singing", "overlap", "skip"]);
 const ALL_SPEAKERS_DEFECT_LABELS = new Set(["singing", "overlap", "skip"]);
 const ALL_SPEAKERS_DEFECT_DECISIONS = DECISIONS.filter((d) => d.label !== "correct" && d.label !== "wrong");
 const REMAINING_SPEAKER_KEY = "__remaining__";
+const UNASSIGNED_SPEAKER_SENTINEL = Symbol("ve:unassigned_remaining");
+const CREATE_SPAN_MIN_SEC = 0.20;
+const CREATE_SPAN_MAX_SEC = 60.0;
+const MIN_KEEP_SEGMENT_SEC = 0.35;
 const BATCH_MODE_LABELS = Object.assign(Object.create(null), {
   zero_ref: "无参考",
   multi_target: "多角色",
@@ -75,13 +79,44 @@ export function initReviewView(container, ctx) {
   let reviewSaveChain = Promise.resolve(true);
   let pendingReviewSaves = 0;
   let importingFolder = false;
-  let mergeModalOpening = false;
+  let pendingActionLock = 0;
   let sttTriggerBusy = false;
   let autoSttSeq = 0;
+  let sttTerminalEventSeq = 0;
   let llmCorrectBusy = false;
+  let llmCorrectSeq = 0;
   let activeLlmCorrectJob = null;
   let activateSyncRaf = 0;
   let activateSyncTimer = null;
+  let closeActiveReviewModal = null;
+  let inlineEditClosing = false;
+
+  function _trackReviewModal(closeFn) {
+    closeActiveReviewModal = closeFn;
+    return () => {
+      if (closeActiveReviewModal === closeFn) closeActiveReviewModal = null;
+    };
+  }
+
+  function _closeActiveReviewModal() {
+    const closeFn = closeActiveReviewModal;
+    closeActiveReviewModal = null;
+    if (typeof closeFn === "function") closeFn();
+  }
+
+  function _isReviewModalStale(modalBatch, modalDetailGen, closeFn = null) {
+    if (state.currentBatch !== modalBatch) {
+      closeFn?.();
+      toast.warn("当前批次已切换，已取消旧弹窗提交");
+      return true;
+    }
+    if (state.detailReqSeq !== modalDetailGen) {
+      closeFn?.();
+      toast.warn("当前批次数据已更新，已取消旧弹窗提交，请重试");
+      return true;
+    }
+    return false;
+  }
 
   function _clearActivateSync() {
     if (activateSyncRaf) {
@@ -134,11 +169,46 @@ export function initReviewView(container, ctx) {
   const state = {
     batches: [],
     currentBatch: "",
+    loadingBatch: null,
     loadedBatchSummarySig: "",
     detail: null, // { name, path, manifest, reviews, review_path, segments, speakers, cluster_summary, languages }
     reviews: {}, // map of str(ordinal) -> review entry
     seedOverrides: {}, // map of str(ordinal) -> boolean
-    activeSpeaker: "", // "" = all speakers, REMAINING_SPEAKER_KEY = unassigned remaining
+    speakerFilterMode: "all", // "all" | "unassigned" | "speaker"
+    selectedSpeakerName: "", // concrete speaker label when speakerFilterMode === "speaker" (may be "__remaining__")
+    get activeSpeaker() {
+      if (this.speakerFilterMode === "unassigned") return UNASSIGNED_SPEAKER_SENTINEL;
+      if (this.speakerFilterMode === "speaker") return this.selectedSpeakerName;
+      return "";
+    },
+    set activeSpeaker(value) {
+      if (value === UNASSIGNED_SPEAKER_SENTINEL) {
+        this.speakerFilterMode = "unassigned";
+        this.selectedSpeakerName = "";
+        return;
+      }
+      const str = String(value || "");
+      if (!str) {
+        this.speakerFilterMode = "all";
+        this.selectedSpeakerName = "";
+        return;
+      }
+      if (str === REMAINING_SPEAKER_KEY) {
+        const hasRealNamedRemaining = (this.detail?.speakers || []).some(
+          (s) => s && s.speaker_label === REMAINING_SPEAKER_KEY
+        );
+        if (hasRealNamedRemaining) {
+          this.speakerFilterMode = "speaker";
+          this.selectedSpeakerName = REMAINING_SPEAKER_KEY;
+        } else {
+          this.speakerFilterMode = "unassigned";
+          this.selectedSpeakerName = "";
+        }
+        return;
+      }
+      this.speakerFilterMode = "speaker";
+      this.selectedSpeakerName = str;
+    },
     filter: "all", // all | unreviewed | correct | rejected | partial | borderline | seeds
     sort: "ordinal", // ordinal | suspicion | score_asc | score_desc | dur_asc
     seedMode: false,
@@ -151,6 +221,8 @@ export function initReviewView(container, ctx) {
     saving: false,
     saveTimer: null,
     exportBusy: false,
+    exportSpeakerManual: false,
+    exportLangManual: false,
     speed: 1.0,
     markMode: false,
     spanMode: false,
@@ -170,10 +242,19 @@ export function initReviewView(container, ctx) {
     transcriptDraftOrd: null,
     transcriptDraftSeq: 0,
     transcriptSavedSeq: 0,
+    inlineEditOrd: null,
+    inlineEditRawVal: "",
+    inlineEditInitialVal: "",
+    inlineEditDraftVal: "",
+    inlineEditIsPartial: false,
+    inlineEditHadOverride: false,
     detailReqSeq: 0,
     reviewDirtySeq: 0,
     reviewSavedSeq: 0,
     reviewSaveSeq: 0,
+    reviewRevision: null,
+    dirtyReviewOrds: new Set(),
+    dirtyReviewVersions: new Map(),
     seedSaveChain: Promise.resolve(true),
     recentSavedTranscripts: new Map(),
     manualTextVersions: new Map(),
@@ -183,8 +264,11 @@ export function initReviewView(container, ctx) {
     recentSttByFile: new Map(),
     mediaVersions: new Map(),
     autoSttTimers: new Map(),
+    pendingAutoSttJobs: new Map(),
     autoSttRequestDraftSeq: new Map(),
     autoSttPending: new Map(),
+    sttStartPending: new Map(),
+    sttTerminalSeqBySeg: new Map(),
     manualEditSeqBySeg: new Map(),
   };
 
@@ -206,7 +290,8 @@ export function initReviewView(container, ctx) {
           <span class="pill mono" id="rev-progress-pill">已复核 0 / 0</span>
           <button class="btn btn-sm btn-ghost" id="rev-trust-main-btn" type="button" title="将未标注的主输出片段一键标为目标">一键信任主输出</button>
           <button class="btn btn-sm btn-ghost" id="rev-llm-correct-btn" type="button" disabled title="使用 LLM 结合对齐字幕批量纠偏台词文本">LLM 字幕纠偏</button>
-          <button class="btn btn-sm btn-ghost" id="rev-undo-btn" type="button" disabled title="撤销上一次修改 (Ctrl+Z)">撤销 <span class="kbd">Ctrl+Z</span></button>
+          <button class="btn btn-sm btn-ghost is-hidden" id="rev-run-stt-btn" type="button">识别字幕</button>
+          <button class="btn btn-sm btn-ghost" id="rev-undo-btn" type="button" disabled title="撤销上一次修改 (Ctrl+Z)">撤销</button>
           <label class="check-label" title="隐藏声纹分与质量评级以避免主观锚定 (快捷键 B)">
             <input type="checkbox" id="rev-blind-chk" />
             <span>盲听 <span class="kbd">B</span></span>
@@ -286,6 +371,7 @@ export function initReviewView(container, ctx) {
                 <span class="deck-filename truncate" id="deck-filename">—</span>
                 <span class="pill mono" id="deck-dur">0.00s</span>
                 <span class="pill is-hidden" id="deck-spk-pill"></span>
+                <span class="pill mono seg-lang-pill is-hidden" id="rev-lang-pill"></span>
               </div>
               <div class="deck-header-right">
                 <div class="deck-telemetry mono is-hidden" id="deck-telemetry"></div>
@@ -342,7 +428,9 @@ export function initReviewView(container, ctx) {
                   <span class="muted">未标记污染区间</span>
                 </div>
                 <div class="waveform-hintbar-right">
+                  <span class="muted wave-gesture-hint">左拖混入 · 右拖圈选 · 定位后中键切分</span>
                   <span class="mono muted" id="wave-sr-info"></span>
+                  <span class="save-indicator" id="rev-save-status">就绪</span>
                 </div>
               </div>
             </div>
@@ -374,28 +462,9 @@ export function initReviewView(container, ctx) {
                   <button class="speed-pill" data-speed="1.5" type="button">1.5x</button>
                 </div>
                 <button class="btn btn-sm btn-ghost" id="tp-keep-play" type="button" disabled title="自动跳过红色污染区间试听保留段">仅听保留段</button>
-                <button class="btn btn-sm btn-ghost tool-toggle" id="tp-mark-mode" type="button" title="开启后在波形上任意位置直接拖拽画红区">标记混入</button>
-                <button class="btn btn-sm btn-ghost" id="tp-span-mode" type="button" title="左键拖选区间以补录新句或剪除片段（也可直接按住鼠标右键拖选）">圈选区间</button>
-                <button class="btn btn-sm btn-ghost split-seg-btn" id="tp-split-seg" type="button" title="按当前播放头位置切分为 2 段（距左右边界至少 0.15 秒）">切分为 2 段</button>
                 <button class="btn btn-sm btn-ghost reset-bounds-btn" id="tp-reset-bounds" type="button" disabled title="一键重置左右边界回到原始切割位置 (快捷键 0)">重置边界 <span class="kbd">0</span></button>
                 <button class="btn btn-sm btn-ghost" id="tp-clear-partial" type="button" disabled>清除混入</button>
               </div>
-            </div>
-
-            <!-- Transcript Editor -->
-            <div class="transcript-box">
-              <div class="transcript-head">
-                <div class="transcript-head-left">
-                  <span id="rev-text-label">识别台词</span>
-                  <span class="pill mono seg-lang-pill is-hidden" id="rev-lang-pill"></span>
-                  <span class="transcript-partial-hint is-hidden" id="rev-partial-full-hint"></span>
-                </div>
-                <div class="transcript-head-right">
-                  <span class="save-indicator" id="rev-save-status">就绪</span>
-                  <button class="btn btn-xs btn-ghost is-hidden" id="rev-run-stt-btn" type="button"></button>
-                </div>
-              </div>
-              <textarea class="textarea transcript-input" id="rev-transcript" rows="2" placeholder="输入或校对台词"></textarea>
             </div>
 
             <!-- 6 Tactile Decision Hotkey Cards -->
@@ -573,6 +642,7 @@ export function initReviewView(container, ctx) {
       },
       onBoundaryChange: (leftDelta, rightDelta) => _handleBoundaryChange(leftDelta, rightDelta),
       onIntervalsChange: (intervals) => _handleIntervalsChange(intervals),
+      onMiddleSplit: () => splitCurrentSegment(),
       onError: (msg) => toast.warn(msg),
     }
   );
@@ -595,11 +665,28 @@ export function initReviewView(container, ctx) {
     return (state.detail?.speakers || []).filter((s) => s && s.speaker_label);
   }
 
+  function _setSpeakerFilter(mode, name = "") {
+    if (mode === "unassigned") {
+      state.speakerFilterMode = "unassigned";
+      state.selectedSpeakerName = "";
+    } else if (mode === "speaker" && name) {
+      state.speakerFilterMode = "speaker";
+      state.selectedSpeakerName = String(name);
+    } else {
+      state.speakerFilterMode = "all";
+      state.selectedSpeakerName = "";
+    }
+  }
+
+  function _activeSpeakerName(speaker = state.activeSpeaker) {
+    return typeof speaker === "string" ? speaker : "";
+  }
+
   function _isMinorSpeakerLabel(label, kind = "") {
     return (
       !label ||
+      label === UNASSIGNED_SPEAKER_SENTINEL ||
       label === "_minor_speakers" ||
-      label === REMAINING_SPEAKER_KEY ||
       kind === "minor" ||
       kind === "remaining"
     );
@@ -618,26 +705,46 @@ export function initReviewView(container, ctx) {
   }
 
   function _isRemainingSpeakerActive(speaker = state.activeSpeaker) {
-    return speaker === REMAINING_SPEAKER_KEY;
+    return speaker === UNASSIGNED_SPEAKER_SENTINEL;
   }
 
-  function _isNonSeedableSpeaker(speaker) {
-    return !speaker || speaker === "_minor_speakers" || speaker === REMAINING_SPEAKER_KEY;
+  function _isNonSeedableSpeaker(speaker = state.activeSpeaker) {
+    return !speaker || speaker === "_minor_speakers" || speaker === UNASSIGNED_SPEAKER_SENTINEL;
   }
 
   function _segMatchesActiveSpeaker(seg, activeSpeaker = state.activeSpeaker) {
     if (!activeSpeaker) return true;
-    if (activeSpeaker === REMAINING_SPEAKER_KEY) return _isRemainingSegment(seg);
+    if (activeSpeaker === UNASSIGNED_SPEAKER_SENTINEL) return _isRemainingSegment(seg);
     return seg.speaker_label === activeSpeaker;
   }
 
   function _isValidActiveSpeaker(speaker, detail = state.detail) {
     if (!speaker) return false;
     const speakers = (detail?.speakers || []).filter((s) => s && s.speaker_label);
-    if (speaker === REMAINING_SPEAKER_KEY) {
+    if (speaker === UNASSIGNED_SPEAKER_SENTINEL) {
       return speakers.length > 0 && _remainingSegments(detail?.segments).length > 0;
     }
     return speakers.some((s) => s.speaker_label === speaker);
+  }
+
+  function _restoreSpeakerFilterValue(prevSpeaker, detail = state.detail) {
+    if (prevSpeaker === UNASSIGNED_SPEAKER_SENTINEL) {
+      if (!detail || _isValidActiveSpeaker(UNASSIGNED_SPEAKER_SENTINEL, detail)) {
+        _setSpeakerFilter("unassigned", "");
+      } else {
+        _setSpeakerFilter("all", "");
+      }
+      return;
+    }
+    if (typeof prevSpeaker === "string" && prevSpeaker) {
+      if (!detail || _isValidActiveSpeaker(prevSpeaker, detail)) {
+        _setSpeakerFilter("speaker", prevSpeaker);
+      } else {
+        _setSpeakerFilter("all", "");
+      }
+      return;
+    }
+    _setSpeakerFilter("all", "");
   }
 
   function _concreteSpeakers() {
@@ -645,13 +752,13 @@ export function initReviewView(container, ctx) {
   }
 
   function _isAllSpeakersView() {
-    return _batchSpeakers().length > 0 && state.activeSpeaker === "";
+    return _batchSpeakers().length > 0 && state.speakerFilterMode === "all";
   }
 
   function _isSpeakerAttributionView() {
     return (
       _batchSpeakers().length > 0 &&
-      (state.activeSpeaker === "" || state.activeSpeaker === REMAINING_SPEAKER_KEY)
+      (state.speakerFilterMode === "all" || state.speakerFilterMode === "unassigned")
     );
   }
 
@@ -686,7 +793,7 @@ export function initReviewView(container, ctx) {
       const r = Math.abs(Number(entry.boundary_adjust.right_delta) || 0);
       if (l > 1e-4 || r > 1e-4) return true;
     }
-    if (entry.revised_text !== undefined && entry.revised_text !== null && String(entry.revised_text) !== "") {
+    if (entry.revised_text !== undefined && entry.revised_text !== null) {
       return true;
     }
     if (entry.notes !== undefined && entry.notes !== null && String(entry.notes).trim() !== "") {
@@ -700,7 +807,25 @@ export function initReviewView(container, ctx) {
   }
 
   function _isInteractionLocked() {
-    return Boolean(state.segmentOpBusy || state.batchSwitching);
+    return Boolean(
+      state.segmentOpBusy ||
+        state.batchSwitching ||
+        state.exportBusy ||
+        state.seedExportBusy ||
+        pendingActionLock > 0
+    );
+  }
+
+  function _acquireActionLock() {
+    let released = false;
+    pendingActionLock += 1;
+    _syncSegmentOpButtons();
+    return () => {
+      if (released) return;
+      released = true;
+      pendingActionLock = Math.max(0, pendingActionLock - 1);
+      _syncSegmentOpButtons();
+    };
   }
 
   function _isRegroupPending() {
@@ -715,9 +840,56 @@ export function initReviewView(container, ctx) {
     return _isRegroupPending() ? REGROUP_PENDING_HINT : INCOMPLETE_BATCH_EDIT_HINT;
   }
 
-  function _markReviewDirty() {
+  function _normalizeReviewRevision(raw) {
+    if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+      return raw;
+    }
+    return null;
+  }
+
+  function _isReviewConflictError(err) {
+    if (!err || Number(err.status) !== 409) return false;
+    const code = err.code || err.data?.code || err.payload?.code || "";
+    return code === "review_conflict";
+  }
+
+  function _markReviewDirty(ords = null) {
     state.reviewDirtySeq += 1;
-    return state.reviewDirtySeq;
+    const seq = state.reviewDirtySeq;
+    if (ords !== null && ords !== undefined) {
+      const list = Array.isArray(ords) || ords instanceof Set ? ords : [ords];
+      for (const rawOrd of list) {
+        const ordNum = Number(rawOrd);
+        if (!Number.isFinite(ordNum)) continue;
+        const prev = state.dirtyReviewVersions.get(ordNum) || 0;
+        if (seq >= prev) {
+          state.dirtyReviewVersions.set(ordNum, seq);
+        }
+        state.dirtyReviewOrds.add(ordNum);
+      }
+    }
+    return seq;
+  }
+
+  function _clearDirtyReviewOrdsUpTo(snapshotDirtySeq) {
+    for (const [ord, ver] of [...state.dirtyReviewVersions.entries()]) {
+      if (ver <= snapshotDirtySeq) {
+        state.dirtyReviewVersions.delete(ord);
+        state.dirtyReviewOrds.delete(ord);
+      }
+    }
+    if (state.reviewSavedSeq >= state.reviewDirtySeq) {
+      for (const ord of [...state.dirtyReviewOrds]) {
+        if (!state.dirtyReviewVersions.has(ord)) {
+          state.dirtyReviewOrds.delete(ord);
+        }
+      }
+    }
+  }
+
+  function _clearAllDirtyReviewOrds() {
+    state.dirtyReviewVersions.clear();
+    state.dirtyReviewOrds.clear();
   }
 
   function _markManualTextDirty(ord, dirtySeq = state.reviewDirtySeq) {
@@ -730,7 +902,11 @@ export function initReviewView(container, ctx) {
   }
 
   function _isReviewDirty() {
-    return state.reviewDirtySeq > state.reviewSavedSeq || state.manualTextVersions.size > 0;
+    return (
+      state.reviewDirtySeq > state.reviewSavedSeq ||
+      state.manualTextVersions.size > 0 ||
+      state.dirtyReviewOrds.size > 0
+    );
   }
 
   function _segSeedAudioFile(seg) {
@@ -785,6 +961,51 @@ export function initReviewView(container, ctx) {
     return payload;
   }
 
+  function _applyAutoSeedOrdinals(autoOrdinals) {
+    if (!Array.isArray(autoOrdinals) || !Array.isArray(state.detail?.segments)) return false;
+    const autoSet = new Set(autoOrdinals.map(Number).filter(Number.isFinite));
+    let isSeedChanged = false;
+    for (const seg of state.detail.segments) {
+      if (!seg || seg.ordinal == null) continue;
+      const ordNum = Number(seg.ordinal);
+      const ordKey = String(seg.ordinal);
+      const locallyBlocked = _isSeedBlockedLabel(_rev(seg)?.label);
+      const nextAuto = autoSet.has(ordNum) && !locallyBlocked;
+      seg.seed_auto = nextAuto;
+      if (locallyBlocked && autoSet.has(ordNum)) {
+        seg._seedAutoBeforeWrong = true;
+      } else if (!state.dirtyReviewOrds.has(ordNum)) {
+        delete seg._seedAutoBeforeWrong;
+      }
+      const hasPendingSeedOp = seedOpTokens.has(ordKey);
+      const hasExplicitOverride =
+        Object.prototype.hasOwnProperty.call(state.seedOverrides, ordKey) &&
+        typeof state.seedOverrides[ordKey] === "boolean";
+      if (!hasPendingSeedOp && !hasExplicitOverride) {
+        const nextIsSeed = Boolean(nextAuto);
+        if (Boolean(seg.is_seed) !== nextIsSeed) {
+          seg.is_seed = nextIsSeed;
+          isSeedChanged = true;
+        }
+      }
+    }
+    if (isSeedChanged) {
+      if (state.seedMode) {
+        _rebuildFiltered(true);
+        if (!state.filteredIndices.includes(state.currentSegIndex)) {
+          _syncSelectionToFiltered({ autoPlay: false });
+        } else {
+          _syncDecisionGridState();
+        }
+      } else {
+        _updateSeedStats();
+      }
+    } else if (state.seedMode) {
+      _updateSeedStats();
+    }
+    return isSeedChanged;
+  }
+
   function _enqueueSeedSave({
     batchName,
     overrides,
@@ -807,15 +1028,36 @@ export function initReviewView(container, ctx) {
       .catch(() => false)
       .then(async () => {
         try {
-          await api.post(`/api/batches/${encodeURIComponent(batchName)}/seeds`, payload);
+          const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/seeds`, payload);
           if (state.currentBatch === batchName) {
+            if (
+              res &&
+              typeof res === "object" &&
+              Object.prototype.hasOwnProperty.call(res, "review_revision")
+            ) {
+              state.reviewRevision = _normalizeReviewRevision(res.review_revision);
+            }
+            const hasAutoOrdinals = Array.isArray(res?.auto_seed_ordinals);
+            const autoSet = hasAutoOrdinals
+              ? new Set(res.auto_seed_ordinals.map(Number).filter(Number.isFinite))
+              : null;
             for (const [ordKey, nextSt] of Object.entries(nextStates || {})) {
               if (seedOpTokens.get(ordKey) === opToken) {
                 seedOpTokens.delete(ordKey);
                 seedPendingBaseline.delete(ordKey);
               } else if (seedPendingBaseline.has(ordKey)) {
-                seedPendingBaseline.set(ordKey, nextSt);
+                if (autoSet && nextSt && !nextSt.hadOverride) {
+                  seedPendingBaseline.set(ordKey, {
+                    ...nextSt,
+                    isSeed: autoSet.has(Number(ordKey)),
+                  });
+                } else {
+                  seedPendingBaseline.set(ordKey, nextSt);
+                }
               }
+            }
+            if (hasAutoOrdinals) {
+              _applyAutoSeedOrdinals(res.auto_seed_ordinals);
             }
           }
           return true;
@@ -872,8 +1114,8 @@ export function initReviewView(container, ctx) {
     const renameBtn = container.querySelector("#spk-rename-btn");
     const mergeBtn = container.querySelector("#spk-merge-btn");
     const seedsBtn = container.querySelector("#spk-seeds-btn");
-    const isMinorActive = state.activeSpeaker === "_minor_speakers";
-    const isRemainingActive = state.activeSpeaker === REMAINING_SPEAKER_KEY;
+    const isMinorActive = _activeSpeakerName() === "_minor_speakers";
+    const isRemainingActive = _isRemainingSpeakerActive();
     if (renameBtn) {
       renameBtn.disabled = locked || !structEditable || isMinorActive || isRemainingActive;
       renameBtn.title = !structEditable && state.detail ? lockHint : "重命名当前人物";
@@ -886,6 +1128,36 @@ export function initReviewView(container, ctx) {
       seedsBtn.disabled = locked || regroupPending || isRemainingActive;
       seedsBtn.title = regroupPending ? REGROUP_PENDING_HINT : "";
     }
+  }
+
+  function _selectedSegmentsSpeakerConflict(indices = state.selectedSegIndices) {
+    const segs = state.detail?.segments || [];
+    const namedSpeakers = new Set();
+    let hasUnassigned = false;
+    for (const idx of indices) {
+      const seg = segs[idx];
+      if (!seg) continue;
+      const label = String(seg.speaker_label || "").trim();
+      if (
+        !label ||
+        label === "_excluded" ||
+        label === "其他人物" ||
+        _isMinorSpeakerLabel(label, seg.speaker_kind)
+      ) {
+        hasUnassigned = true;
+        continue;
+      }
+      namedSpeakers.add(label);
+    }
+    if (namedSpeakers.size > 1) return "不能跨不同人物合并片段";
+    if (namedSpeakers.size > 0 && hasUnassigned) {
+      return "不能将具名人物片段与未归属散句直接合并，请先改归人物";
+    }
+    return "";
+  }
+
+  function _selectedSegmentsCrossSpeakers(indices = state.selectedSegIndices) {
+    return Boolean(_selectedSegmentsSpeakerConflict(indices));
   }
 
   function _syncSegmentOpButtons() {
@@ -916,17 +1188,12 @@ export function initReviewView(container, ctx) {
     if (batchSel) batchSel.disabled = locked;
     const refreshBtn = container.querySelector("#rev-refresh-btn");
     if (refreshBtn) refreshBtn.disabled = locked;
+    const mergeCorpusBtn = container.querySelector("#rev-merge-corpus-btn");
+    if (mergeCorpusBtn) mergeCorpusBtn.disabled = locked;
     const prevBtn = container.querySelector("#tp-prev");
     if (prevBtn) prevBtn.disabled = locked;
     const nextBtn = container.querySelector("#tp-next");
     if (nextBtn) nextBtn.disabled = locked;
-    const markBtn = container.querySelector("#tp-mark-mode");
-    if (markBtn) {
-      markBtn.disabled = locked || regroupPending;
-      markBtn.title = regroupPending ? REGROUP_PENDING_HINT : "";
-    }
-    const spanBtn = container.querySelector("#tp-span-mode");
-    if (spanBtn) spanBtn.disabled = locked;
     const resetBoundsBtn = container.querySelector("#tp-reset-bounds");
     if (resetBoundsBtn) {
       resetBoundsBtn.disabled = locked || regroupPending || !hasBounds;
@@ -938,18 +1205,11 @@ export function initReviewView(container, ctx) {
       clearPartialBtn.title = regroupPending ? REGROUP_PENDING_HINT : "";
     }
 
-    const splitBtn = container.querySelector("#tp-split-seg");
-    if (splitBtn) {
-      splitBtn.disabled = locked || !curSeg || !structEditable;
-      splitBtn.title =
-        !structEditable && state.detail
-          ? structHint
-          : "按当前播放头位置切分为 2 段（距左右边界至少 0.15 秒）";
-    }
     const mergeBtn = container.querySelector("#rev-merge-segs-btn");
     if (mergeBtn) {
-      mergeBtn.disabled = locked || !structEditable || state.selectedSegIndices.size < 2;
-      mergeBtn.title = !structEditable && state.detail ? structHint : "";
+      const mergeConflict = _selectedSegmentsSpeakerConflict();
+      mergeBtn.disabled = locked || !structEditable || state.selectedSegIndices.size < 2 || Boolean(mergeConflict);
+      mergeBtn.title = !structEditable && state.detail ? structHint : mergeConflict;
     }
     const allSpkSel = container.querySelector("#rev-allspk-select");
     if (allSpkSel) {
@@ -967,11 +1227,14 @@ export function initReviewView(container, ctx) {
       btn.disabled = locked || !structEditable;
       btn.title = !structEditable && state.detail ? structHint : "按 2 或点击展开人物下拉框";
     });
-    const transcriptEl = container.querySelector("#rev-transcript");
-    if (transcriptEl) {
-      transcriptEl.readOnly = locked || regroupPending;
-      transcriptEl.title = regroupPending ? REGROUP_PENDING_HINT : "";
-      transcriptEl.setAttribute("aria-busy", locked ? "true" : "false");
+    const inlineEditEl = _getActiveInlineEditEl();
+    if (inlineEditEl) {
+      if (regroupPending) {
+        _cancelInlineEdit();
+      } else {
+        inlineEditEl.readOnly = locked;
+        inlineEditEl.setAttribute("aria-busy", locked ? "true" : "false");
+      }
     }
     const saveReviewBtn = container.querySelector("#exp-save-review-btn");
     if (saveReviewBtn) {
@@ -980,7 +1243,7 @@ export function initReviewView(container, ctx) {
     }
     const expRunBtn = container.querySelector("#exp-run-btn");
     if (expRunBtn) {
-      expRunBtn.disabled = state.exportBusy || regroupPending;
+      expRunBtn.disabled = locked || state.exportBusy || regroupPending;
       expRunBtn.title = regroupPending ? REGROUP_PENDING_HINT : "";
     }
     const seedResetBtn = container.querySelector("#seed-reset-auto-btn");
@@ -1083,7 +1346,7 @@ export function initReviewView(container, ctx) {
       const baseStart = Number(seg.video_start || 0);
       const baseEnd = Number(seg.video_end || 0);
       const vStart = Math.max(0, baseStart + leftDelta);
-      const vEnd = Math.max(vStart + 0.15, baseEnd + rightDelta);
+      const vEnd = Math.min(vStart + 120.0, Math.max(vStart + 0.15, baseEnd + rightDelta));
       nextSrc =
         typeof videoSliceUrl === "function"
           ? videoSliceUrl(seg.video_path, vStart, vEnd)
@@ -1301,6 +1564,37 @@ export function initReviewView(container, ctx) {
     };
   }
 
+  function _resolveSegmentLanguage(seg, rev = _rev(seg)) {
+    if (!seg || typeof seg !== "object") return "";
+    const curSig = _sttEditSignature(rev);
+    if (
+      rev &&
+      typeof rev === "object" &&
+      curSig &&
+      rev.language &&
+      rev.language_sig &&
+      _sttEditSigMatches(curSig, rev.language_sig)
+    ) {
+      return String(rev.language).trim();
+    }
+    return String(seg.row?.language || seg.row?.language_code || seg.language || "").trim();
+  }
+
+  function _renderSegmentLangPill(seg, rev = _rev(seg)) {
+    const langPill = container.querySelector("#rev-lang-pill");
+    if (!langPill) return;
+    const langInfo = _formatLanguageDisplay(_resolveSegmentLanguage(seg, rev));
+    if (langInfo) {
+      langPill.textContent = langInfo.short;
+      langPill.title = `识别语种：${langInfo.label}`;
+      langPill.classList.remove("is-hidden");
+    } else {
+      langPill.textContent = "";
+      langPill.title = "";
+      langPill.classList.add("is-hidden");
+    }
+  }
+
   function _syncUndoButton() {
     const undoBtn = container.querySelector("#rev-undo-btn");
     if (undoBtn) {
@@ -1320,19 +1614,121 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function _pushUndo(ordinals) {
+  function _segAudioIdentity(seg) {
+    if (!seg || typeof seg !== "object") return { audio_rel: "", file_name: "" };
+    const audio_rel = String(seg.relative || seg.row?.audio_file || "").replace(/\\/g, "/").trim();
+    const file_name = String(
+      seg.filename || (audio_rel ? basename(audio_rel) : "") || basename(seg.path || seg.file || seg.audio_file || "")
+    ).trim();
+    return { audio_rel, file_name };
+  }
+
+  function _segMatchesAudioIdentity(seg, identity) {
+    if (!identity || typeof identity !== "object") return true;
+    const wantRel = String(identity.audio_rel || "").replace(/\\/g, "/").trim();
+    const wantName = String(identity.file_name || "").trim();
+    if (!wantRel && !wantName) return true;
+    if (!seg) return false;
+    const cur = _segAudioIdentity(seg);
+    if (wantRel && cur.audio_rel) {
+      return cur.audio_rel === wantRel;
+    }
+    if (wantName && cur.file_name) {
+      return cur.file_name === wantName;
+    }
+    return false;
+  }
+
+  function _syncStructureUndoStack(detail) {
+    if (!detail || typeof detail !== "object") return;
+    if (Array.isArray(detail.structure_undo_ids)) {
+      const serverIds = detail.structure_undo_ids
+        .filter((id) => id !== null && id !== undefined && String(id).trim() !== "")
+        .map((id) => String(id));
+      const serverIdSet = new Set(serverIds);
+      let invalidCutoff = -1;
+      for (let i = 0; i < state.undoStack.length; i++) {
+        const entry = state.undoStack[i];
+        if (entry?.kind !== "batch_edit") continue;
+        if (entry.opId && !serverIdSet.has(String(entry.opId))) {
+          invalidCutoff = i;
+        }
+      }
+      if (invalidCutoff >= 0) {
+        state.undoStack = state.undoStack.slice(invalidCutoff + 1);
+      }
+      const batchEditIndices = [];
+      for (let i = 0; i < state.undoStack.length; i++) {
+        if (state.undoStack[i]?.kind === "batch_edit") batchEditIndices.push(i);
+      }
+      if (batchEditIndices.length > serverIds.length) {
+        const cutoffIdx = batchEditIndices[batchEditIndices.length - serverIds.length - 1];
+        state.undoStack = state.undoStack.slice(cutoffIdx + 1);
+      }
+      _syncUndoButton();
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(detail, "undo_depth")) {
+      const rawDepth = Number(detail.undo_depth);
+      if (!Number.isFinite(rawDepth)) return;
+      const serverDepth = Math.max(0, Math.floor(rawDepth));
+      const batchEditIndices = [];
+      for (let i = 0; i < state.undoStack.length; i++) {
+        if (state.undoStack[i]?.kind === "batch_edit") batchEditIndices.push(i);
+      }
+      if (batchEditIndices.length > serverDepth) {
+        const cutoffIdx = batchEditIndices[batchEditIndices.length - serverDepth - 1];
+        state.undoStack = state.undoStack.slice(cutoffIdx + 1);
+        _syncUndoButton();
+      }
+    }
+  }
+
+  function _pushUndo(ordinals, { includeSeedState = false } = {}) {
     const snapshot = {};
+    const audioIdentities = {};
+    const seedSnapshot = includeSeedState ? {} : null;
+    const segByOrd = new Map(
+      (state.detail?.segments || [])
+        .filter((s) => s && s.ordinal != null)
+        .map((s) => [String(s.ordinal), s])
+    );
     for (const ord of ordinals) {
       const k = String(ord);
       snapshot[k] = state.reviews[k] ? JSON.parse(JSON.stringify(state.reviews[k])) : undefined;
+      const seg = segByOrd.get(k);
+      if (seg) {
+        audioIdentities[k] = _segAudioIdentity(seg);
+        if (seedSnapshot) {
+          seedSnapshot[k] = {
+            is_seed: Boolean(seg.is_seed),
+            ...(Object.prototype.hasOwnProperty.call(seg, "seed_auto") ? { seed_auto: Boolean(seg.seed_auto) } : {}),
+            ...(Object.prototype.hasOwnProperty.call(seg, "_seedAutoBeforeWrong")
+              ? { _seedAutoBeforeWrong: Boolean(seg._seedAutoBeforeWrong) }
+              : {}),
+          };
+        }
+      } else if (snapshot[k]?.filename) {
+        audioIdentities[k] = { audio_rel: "", file_name: String(snapshot[k].filename) };
+      }
     }
-    state.undoStack.push({ kind: "review", snapshot, segIndex: state.currentSegIndex });
+    const entry = {
+      kind: "review",
+      snapshot,
+      audioIdentities,
+      ...(seedSnapshot ? { seedSnapshot } : {}),
+      segIndex: state.currentSegIndex,
+    };
+    state.undoStack.push(entry);
     if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
     _syncUndoButton();
+    return entry;
   }
 
   function _pushBatchEditUndo({
     label,
+    opId = null,
+    syncDetail = null,
     prevOrdinal = null,
     prevSpeaker = undefined,
     prevFilter = undefined,
@@ -1342,9 +1738,16 @@ export function initReviewView(container, ctx) {
     prevContextPadCustomized = undefined,
     affectedPaths = [],
   } = {}) {
+    const resolvedOpId =
+      opId !== null && opId !== undefined && String(opId).trim() !== ""
+        ? String(opId)
+        : Array.isArray(syncDetail?.structure_undo_ids) && syncDetail.structure_undo_ids.length > 0
+        ? String(syncDetail.structure_undo_ids[syncDetail.structure_undo_ids.length - 1])
+        : null;
     state.undoStack.push({
       kind: "batch_edit",
       label: label || "片段修改",
+      opId: resolvedOpId,
       prevOrdinal,
       prevSpeaker,
       prevFilter,
@@ -1355,6 +1758,9 @@ export function initReviewView(container, ctx) {
       affectedPaths: Array.isArray(affectedPaths) ? affectedPaths.filter(Boolean) : [],
     });
     if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
+    if (syncDetail) {
+      _syncStructureUndoStack(syncDetail);
+    }
     _syncUndoButton();
   }
 
@@ -1425,8 +1831,7 @@ export function initReviewView(container, ctx) {
         _syncUndoButton();
 
         if (top.prevSpeaker !== undefined) {
-          state.activeSpeaker =
-            top.prevSpeaker && _isValidActiveSpeaker(top.prevSpeaker, state.detail) ? top.prevSpeaker : "";
+          _restoreSpeakerFilterValue(top.prevSpeaker, state.detail);
         }
         if (top.prevSeedMode !== undefined) {
           state.seedMode = Boolean(top.prevSeedMode && !_isNonSeedableSpeaker(state.activeSpeaker));
@@ -1504,9 +1909,19 @@ export function initReviewView(container, ctx) {
           toast.error("选种状态保存存在失败，已取消撤销结构修改，请确认后重试");
           return;
         }
+        if (state.currentBatch !== batchId || state.undoStack[state.undoStack.length - 1] !== top) {
+          toast.warn("撤销记录已变化，请确认后重试");
+          return;
+        }
         _clearAllAutoEditSttTimers({ clearTracking: true });
-        const res = await api.post(`/api/batches/${encodeURIComponent(batchId)}/undo-edit`, {});
-        state.undoStack.pop();
+        const undoPayload =
+          top.opId !== null && top.opId !== undefined && String(top.opId).trim() !== ""
+            ? { op_id: String(top.opId).trim() }
+            : {};
+        const res = await api.post(`/api/batches/${encodeURIComponent(batchId)}/undo-edit`, undoPayload);
+        if (state.undoStack[state.undoStack.length - 1] === top) {
+          state.undoStack.pop();
+        }
 
         const ver = Date.now();
         const bustPaths = new Set();
@@ -1531,13 +1946,11 @@ export function initReviewView(container, ctx) {
           deck.invalidateCache(p);
         }
 
+        const prevActiveSpeaker = state.activeSpeaker;
         if (top.prevSpeaker !== undefined) {
-          state.activeSpeaker =
-            !res?.detail || (top.prevSpeaker && _isValidActiveSpeaker(top.prevSpeaker, res.detail))
-              ? top.prevSpeaker
-              : "";
+          _restoreSpeakerFilterValue(top.prevSpeaker, res?.detail || null);
         } else if (res?.detail && state.activeSpeaker && !_isValidActiveSpeaker(state.activeSpeaker, res.detail)) {
-          state.activeSpeaker = "";
+          _setSpeakerFilter("all", "");
         }
         if (top.prevSeedMode !== undefined) {
           state.seedMode = Boolean(top.prevSeedMode && !_isNonSeedableSpeaker(state.activeSpeaker));
@@ -1562,6 +1975,7 @@ export function initReviewView(container, ctx) {
             preserveUndo: true,
             discardLocalDraft: true,
             autoPlay: false,
+            prevSpeaker: prevActiveSpeaker,
           });
           if (top.prevContextPadCustomized !== undefined) {
             state.contextPadCustomized = top.prevContextPadCustomized;
@@ -1570,9 +1984,63 @@ export function initReviewView(container, ctx) {
         toast.info(`已撤销${top.label || "上一次片段修改"}`);
       } catch (err) {
         const msg = String(err?.message || err || "");
-        if (msg.includes("没有可撤销")) {
-          if (state.undoStack.length && state.undoStack[state.undoStack.length - 1] === top) {
-            state.undoStack.pop();
+        const errUndoIds =
+          (Array.isArray(err?.structure_undo_ids) && err.structure_undo_ids) ||
+          (Array.isArray(err?.payload?.structure_undo_ids) && err.payload.structure_undo_ids) ||
+          (Array.isArray(err?.data?.structure_undo_ids) && err.data.structure_undo_ids) ||
+          null;
+        const isUndoConflict = Boolean(
+          errUndoIds ||
+            msg.includes("没有可撤销") ||
+            msg.includes("撤销记录已变化") ||
+            Number(err?.status) === 404 ||
+            Number(err?.status) === 409 ||
+            err?.code === "undo_conflict"
+        );
+        if (isUndoConflict && state.currentBatch === batchId) {
+          let serverUndoIds = errUndoIds;
+          let syncedFromServer = false;
+          if (serverUndoIds) {
+            _syncStructureUndoStack({ structure_undo_ids: serverUndoIds });
+            syncedFromServer = true;
+          } else {
+            try {
+              const latestDetail = await api.get(`/api/batches/${encodeURIComponent(batchId)}`);
+              if (state.currentBatch === batchId && latestDetail && typeof latestDetail === "object") {
+                if (Array.isArray(latestDetail.structure_undo_ids)) {
+                  serverUndoIds = latestDetail.structure_undo_ids;
+                  _syncStructureUndoStack(latestDetail);
+                  syncedFromServer = true;
+                } else if (Object.prototype.hasOwnProperty.call(latestDetail, "undo_depth")) {
+                  _syncStructureUndoStack(latestDetail);
+                  syncedFromServer = true;
+                }
+              }
+            } catch {
+              // Fall back to local cutoff pruning below
+            }
+          }
+          // If server history still exists but top.opId is no longer the backend stack tail
+          // (e.g. another structural op happened on top of it), prune stale entries through top.
+          const topIdx = state.undoStack.lastIndexOf(top);
+          if (topIdx >= 0) {
+            const normalizedServerIds = Array.isArray(serverUndoIds)
+              ? serverUndoIds
+                  .filter((id) => id !== null && id !== undefined && String(id).trim() !== "")
+                  .map((id) => String(id))
+              : null;
+            const lastServerId =
+              normalizedServerIds && normalizedServerIds.length > 0
+                ? normalizedServerIds[normalizedServerIds.length - 1]
+                : null;
+            const topNoLongerTail = Boolean(
+              !syncedFromServer ||
+                (normalizedServerIds &&
+                  (!top.opId || lastServerId !== String(top.opId)))
+            );
+            if (topNoLongerTail) {
+              state.undoStack = state.undoStack.slice(topIdx + 1);
+            }
           }
           _syncUndoButton();
         }
@@ -1597,6 +2065,15 @@ export function initReviewView(container, ctx) {
         if (!segByOrd.has(ord)) segByOrd.set(ord, s);
       }
       const prevOverrides = item.prevOverrides || {};
+      const audioIdentities = item.audioIdentities && typeof item.audioIdentities === "object" ? item.audioIdentities : {};
+      for (const ordKey of Object.keys(prevOverrides)) {
+        const seg = segByOrd.get(Number(ordKey));
+        if (!seg || !_segMatchesAudioIdentity(seg, audioIdentities[ordKey])) {
+          _syncUndoButton();
+          toast.warn("目标片段音频已变化，已安全取消该条选种撤销以免错写其他音频", 4200);
+          return;
+        }
+      }
       const baselineSnapshots = {};
       const nextStates = {};
       for (const ordKey of Object.keys(prevOverrides)) {
@@ -1632,10 +2109,14 @@ export function initReviewView(container, ctx) {
       }
       _syncUndoButton();
       _rebuildFiltered(false);
-      if (item.segIndex >= 0 && item.segIndex < segs.length) {
+      if (
+        item.segIndex >= 0 &&
+        item.segIndex < segs.length &&
+        state.filteredIndices.includes(item.segIndex)
+      ) {
         selectSegment(item.segIndex, false);
       } else {
-        _renderDeck();
+        _syncSelectionToFiltered({ autoPlay: false });
       }
       _updateSeedStats();
 
@@ -1664,6 +2145,22 @@ export function initReviewView(container, ctx) {
       return;
     }
     const item = state.undoStack.pop();
+    const audioIdentities = item.audioIdentities && typeof item.audioIdentities === "object" ? item.audioIdentities : {};
+    const liveSegs = state.detail?.segments || [];
+    for (const [k, prev] of Object.entries(item.snapshot || {})) {
+      const ordNum = Number(k);
+      const restoredSeg = liveSegs.find((s) => Number(s.ordinal) === ordNum);
+      const expectedIdentity =
+        audioIdentities[k] || (prev?.filename ? { audio_rel: "", file_name: String(prev.filename) } : null);
+      if (expectedIdentity && (!restoredSeg || !_segMatchesAudioIdentity(restoredSeg, expectedIdentity))) {
+        _syncUndoButton();
+        toast.warn("目标片段音频已变化，已安全取消该条标注撤销以免错写其他音频", 4200);
+        return;
+      }
+    }
+    if (state.inlineEditOrd !== null) {
+      _cancelInlineEdit({ rerender: false });
+    }
     if (state.saveTimer) {
       clearTimeout(state.saveTimer);
       state.saveTimer = null;
@@ -1672,11 +2169,35 @@ export function initReviewView(container, ctx) {
     state.transcriptDraftOrd = null;
     state.transcriptDraftSeq += 1;
     state.transcriptSavedSeq = state.transcriptDraftSeq;
+    const restoredOrds = [];
     const restoredManualOrds = [];
+    const restoredAutoSttSegs = [];
     for (const [k, prev] of Object.entries(item.snapshot || {})) {
       const ordNum = Number(k);
+      const curRev = state.reviews[k];
+      const prevIsPartial = prev?.label === "partial";
+      const prevField = prevIsPartial ? "partial_text" : "revised_text";
+      const prevAutoFlag = prevIsPartial ? "partial_stt_auto" : "boundary_stt_auto";
+      const prevIsAuto = Boolean(prev && prev[prevAutoFlag]);
+      const prevHasRevised = Boolean(prev && prev.revised_text !== undefined && prev.revised_text !== null);
+      const curHasRevised = Boolean(curRev && curRev.revised_text !== undefined && curRev.revised_text !== null);
+      const prevHasPartial = Boolean(prev && prev.partial_text !== undefined && prev.partial_text !== null);
+      const curHasPartial = Boolean(curRev && curRev.partial_text !== undefined && curRev.partial_text !== null);
+      const revisedChanged =
+        prevHasRevised !== curHasRevised ||
+        (prevHasRevised && String(prev.revised_text) !== String(curRev.revised_text));
+      const partialChanged =
+        prevHasPartial !== curHasPartial ||
+        (prevHasPartial && String(prev.partial_text) !== String(curRev.partial_text));
+      const textChanged = revisedChanged || partialChanged;
+      const restoredManualText = Boolean(textChanged && !prevIsAuto);
       if (Number.isFinite(ordNum)) {
-        restoredManualOrds.push(ordNum);
+        restoredOrds.push(ordNum);
+        if (restoredManualText) {
+          restoredManualOrds.push(ordNum);
+        } else if (prev === undefined || prevIsAuto) {
+          state.manualTextVersions.delete(ordNum);
+        }
       }
       const restoredSeg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === ordNum);
       const segKey = restoredSeg ? _segSttKey(restoredSeg) : _resolveSegSttKey(ordNum);
@@ -1687,39 +2208,91 @@ export function initReviewView(container, ctx) {
         state.autoSttPending.delete(segKey);
         state.autoSttRequestDraftSeq.delete(segKey);
       }
-      if (segKey) {
-        state.recentSttByFile.delete(segKey);
+      if (segKey && restoredManualText) {
         state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
       }
-      if (Number.isFinite(ordNum)) {
-        state.recentSttByFile.delete(`ord:${ordNum}`);
-      }
+      _deleteRecentSttForSeg(restoredSeg, ordNum);
       for (const [recentKey, recentEntry] of [...state.recentSavedTranscripts.entries()]) {
         if (recentEntry && Number(recentEntry.ordinal) === ordNum) {
           state.recentSavedTranscripts.delete(recentKey);
         }
       }
-      if (prev === undefined) delete state.reviews[k];
-      else state.reviews[k] = prev;
+      if (prev === undefined) {
+        delete state.reviews[k];
+      } else {
+        const restoredRev = { ...prev };
+        const restoredSig = _sttEditSignature(restoredRev);
+        if (restoredRev[prevAutoFlag]) {
+          if (
+            restoredRev.stt_edit_sig === undefined ||
+            restoredRev.stt_edit_sig === null ||
+            (restoredSig && restoredRev.stt_edit_sig === "")
+          ) {
+            restoredRev.stt_edit_sig = restoredSig;
+          } else if (restoredSig && _sttEditSigMatches(restoredSig, restoredRev.stt_edit_sig)) {
+            restoredRev.stt_edit_sig = restoredSig;
+          }
+        }
+        state.reviews[k] = restoredRev;
+        if (restoredSeg && restoredSig && !_hasSavedManualEditText(restoredRev)) {
+          const hasMatchingAuto =
+            Boolean(restoredRev[prevAutoFlag]) &&
+            Boolean(String(restoredRev[prevField] ?? "").trim()) &&
+            _sttEditSigMatches(restoredSig, restoredRev.stt_edit_sig);
+          if (!hasMatchingAuto) {
+            restoredAutoSttSegs.push(restoredSeg);
+          }
+        }
+      }
+      if (
+        restoredSeg &&
+        item.seedSnapshot &&
+        Object.prototype.hasOwnProperty.call(item.seedSnapshot, k)
+      ) {
+        const prevSeed = item.seedSnapshot[k];
+        if (prevSeed && typeof prevSeed === "object") {
+          if (Object.prototype.hasOwnProperty.call(prevSeed, "is_seed")) {
+            restoredSeg.is_seed = Boolean(prevSeed.is_seed);
+          }
+          if (Object.prototype.hasOwnProperty.call(prevSeed, "seed_auto")) {
+            restoredSeg.seed_auto = Boolean(prevSeed.seed_auto);
+          }
+          if (Object.prototype.hasOwnProperty.call(prevSeed, "_seedAutoBeforeWrong")) {
+            restoredSeg._seedAutoBeforeWrong = Boolean(prevSeed._seedAutoBeforeWrong);
+          } else {
+            delete restoredSeg._seedAutoBeforeWrong;
+          }
+        }
+      }
     }
-    if (state.detail) {
-      state.detail.reviews = JSON.parse(JSON.stringify(state.reviews));
-    }
-    const undoDirtySeq = _markReviewDirty();
+    const undoDirtySeq = _markReviewDirty(restoredOrds);
     for (const ordNum of restoredManualOrds) {
       _markManualTextDirty(ordNum, undoDirtySeq);
     }
     _syncUndoButton();
     _rebuildFiltered(false);
-    if (item.segIndex >= 0 && item.segIndex < (state.detail?.segments.length || 0)) {
+    if (
+      item.segIndex >= 0 &&
+      item.segIndex < (state.detail?.segments.length || 0) &&
+      state.filteredIndices.includes(item.segIndex)
+    ) {
       selectSegment(item.segIndex, false);
     } else {
-      _renderDeck();
+      _syncSelectionToFiltered({ autoPlay: false });
     }
+    _updateSeedStats();
     if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
       _renderSpeakerStrip();
     }
-    await saveReviewsNow(true);
+    const undoBatch = state.currentBatch;
+    const saved = await saveReviewsNow(true, { commitInline: true });
+    if (saved && state.currentBatch === undoBatch && restoredAutoSttSegs.length > 0) {
+      for (const segItem of restoredAutoSttSegs) {
+        const liveSeg =
+          (state.detail?.segments || []).find((s) => Number(s.ordinal) === Number(segItem.ordinal)) || segItem;
+        _scheduleAutoEditStt(liveSeg);
+      }
+    }
     toast.info(item.label ? `已撤销${item.label}` : "已撤销上一次标注修改");
   }
 
@@ -1740,7 +2313,440 @@ export function initReviewView(container, ctx) {
     }, delayMs);
   }
 
-  async function saveReviewsNow(silent = false) {
+  function _mergeServerDetailWithLocalDirty(
+    latestDetail,
+    { keepSpeaker = true, keepOrdinal = null, preserveUndo = true, preserveSelection = true } = {}
+  ) {
+    if (!latestDetail || typeof latestDetail !== "object") {
+      return {
+        mergedReviews: JSON.parse(JSON.stringify(state.reviews || {})),
+        hasLocalDirty: _isReviewDirty(),
+        droppedCount: 0,
+      };
+    }
+    const baseReviews =
+      state.detail?.reviews && typeof state.detail.reviews === "object" ? state.detail.reviews : {};
+    const localReviews = state.reviews && typeof state.reviews === "object" ? state.reviews : {};
+    const serverReviews =
+      latestDetail.reviews && typeof latestDetail.reviews === "object"
+        ? JSON.parse(JSON.stringify(latestDetail.reviews))
+        : {};
+    const mergedReviews = JSON.parse(JSON.stringify(serverReviews));
+
+    const nextSegments = Array.isArray(latestDetail.segments)
+      ? latestDetail.segments
+      : Array.isArray(state.detail?.segments)
+      ? state.detail.segments
+      : [];
+    const nextSpeakers = Array.isArray(latestDetail.speakers)
+      ? latestDetail.speakers
+      : Array.isArray(state.detail?.speakers)
+      ? state.detail.speakers
+      : [];
+    const liveSegByOrd = new Map();
+    for (const s of nextSegments) {
+      if (s && s.ordinal != null) {
+        liveSegByOrd.set(Number(s.ordinal), s);
+      }
+    }
+
+    const inlineEl = _getActiveInlineEditEl();
+    const activeInlineOrd =
+      state.inlineEditOrd !== null && Number.isFinite(Number(state.inlineEditOrd))
+        ? Number(state.inlineEditOrd)
+        : null;
+    const hasOpenInlineEdit = activeInlineOrd !== null;
+    const activeInlineVal = inlineEl ? inlineEl.value : state.inlineEditDraftVal;
+    const hasDirtyInlineEdit = Boolean(
+      hasOpenInlineEdit && activeInlineVal !== state.inlineEditInitialVal
+    );
+
+    const localDirtyOrds = new Set();
+    for (const ord of state.dirtyReviewOrds) {
+      const n = Number(ord);
+      if (Number.isFinite(n)) localDirtyOrds.add(n);
+    }
+    for (const ord of state.dirtyReviewVersions.keys()) {
+      const n = Number(ord);
+      if (Number.isFinite(n)) localDirtyOrds.add(n);
+    }
+    for (const ord of state.manualTextVersions.keys()) {
+      const n = Number(ord);
+      if (Number.isFinite(n)) localDirtyOrds.add(n);
+    }
+    if (state.transcriptDirtyOrd !== null && state.transcriptDirtyOrd !== undefined) {
+      const n = Number(state.transcriptDirtyOrd);
+      if (Number.isFinite(n)) localDirtyOrds.add(n);
+    }
+    if (
+      state.transcriptDraftSeq > state.transcriptSavedSeq &&
+      state.transcriptDraftOrd !== null &&
+      state.transcriptDraftOrd !== undefined
+    ) {
+      const n = Number(state.transcriptDraftOrd);
+      if (Number.isFinite(n)) localDirtyOrds.add(n);
+    }
+
+    let droppedCount = 0;
+    let appliedLocalCount = 0;
+    for (const ordNum of localDirtyOrds) {
+      const key = String(ordNum);
+      const liveSeg = liveSegByOrd.get(ordNum);
+      const hasLocal = Object.prototype.hasOwnProperty.call(localReviews, key);
+      const localEntry =
+        hasLocal && localReviews[key] && typeof localReviews[key] === "object"
+          ? JSON.parse(JSON.stringify(localReviews[key]))
+          : undefined;
+
+      if (!liveSeg) {
+        state.dirtyReviewOrds.delete(ordNum);
+        state.dirtyReviewVersions.delete(ordNum);
+        state.manualTextVersions.delete(ordNum);
+        droppedCount += 1;
+        continue;
+      }
+
+      if (localEntry === undefined) {
+        delete mergedReviews[key];
+        appliedLocalCount += 1;
+        continue;
+      }
+
+      if (localEntry.filename && liveSeg.filename && localEntry.filename !== liveSeg.filename) {
+        state.dirtyReviewOrds.delete(ordNum);
+        state.dirtyReviewVersions.delete(ordNum);
+        state.manualTextVersions.delete(ordNum);
+        droppedCount += 1;
+        continue;
+      }
+
+      if (!localEntry.filename && liveSeg.filename) {
+        localEntry.filename = liveSeg.filename;
+      }
+      localEntry.ordinal = liveSeg.ordinal;
+
+      // Field-level 3-way preservation: if local did not edit text, keep server's latest LLM / auto-STT text
+      const baseEntry =
+        baseReviews[key] && typeof baseReviews[key] === "object" ? baseReviews[key] : null;
+      const srvEntry =
+        serverReviews[key] && typeof serverReviews[key] === "object" ? serverReviews[key] : null;
+      const hasLocalManualText =
+        (hasDirtyInlineEdit && ordNum === activeInlineOrd) ||
+        state.manualTextVersions.has(ordNum) ||
+        (state.transcriptDirtyOrd !== null && Number(state.transcriptDirtyOrd) === ordNum) ||
+        (state.transcriptDraftSeq > state.transcriptSavedSeq &&
+          state.transcriptDraftOrd !== null &&
+          Number(state.transcriptDraftOrd) === ordNum);
+
+      if (!hasLocalManualText && srvEntry) {
+        const localEditSig = _sttEditSignature(localEntry);
+        const sameEditSig = _sttEditSigMatches(localEditSig, _sttEditSignature(srvEntry));
+        if (sameEditSig && localEditSig) {
+          if (srvEntry.language && srvEntry.language_sig && _sttEditSigMatches(localEditSig, srvEntry.language_sig)) {
+            localEntry.language = srvEntry.language;
+            localEntry.language_sig = srvEntry.language_sig;
+          }
+          if (srvEntry.stt_edit_sig && _sttEditSigMatches(localEditSig, srvEntry.stt_edit_sig)) {
+            localEntry.stt_edit_sig = srvEntry.stt_edit_sig;
+          }
+        }
+        if (localEntry.label === "partial") {
+          if (
+            srvEntry.label === "partial" &&
+            localEntry.partial_text === baseEntry?.partial_text &&
+            srvEntry.partial_text !== baseEntry?.partial_text &&
+            sameEditSig
+          ) {
+            if (srvEntry.partial_text !== undefined) {
+              localEntry.partial_text = srvEntry.partial_text;
+            }
+            if (srvEntry.partial_stt_auto) {
+              localEntry.partial_stt_auto = true;
+            } else {
+              delete localEntry.partial_stt_auto;
+            }
+            if (Array.isArray(srvEntry.partial_texts)) {
+              localEntry.partial_texts = JSON.parse(JSON.stringify(srvEntry.partial_texts));
+            } else {
+              delete localEntry.partial_texts;
+            }
+          }
+        } else if (
+          localEntry.revised_text === baseEntry?.revised_text &&
+          srvEntry.revised_text !== baseEntry?.revised_text &&
+          (!srvEntry.boundary_stt_auto || sameEditSig)
+        ) {
+          if (srvEntry.revised_text !== undefined) {
+            localEntry.revised_text = srvEntry.revised_text;
+            if (srvEntry.boundary_stt_auto) {
+              localEntry.boundary_stt_auto = true;
+            } else {
+              delete localEntry.boundary_stt_auto;
+            }
+          } else {
+            delete localEntry.revised_text;
+            delete localEntry.boundary_stt_auto;
+            if (!localEditSig) delete localEntry.stt_edit_sig;
+          }
+        }
+      }
+
+      if (_isSeedBlockedLabel(localEntry.label) && state.seedOverrides[key] !== true) {
+        if (liveSeg.seed_auto === true) liveSeg._seedAutoBeforeWrong = true;
+        if (Object.prototype.hasOwnProperty.call(liveSeg, "seed_auto")) liveSeg.seed_auto = false;
+        liveSeg.is_seed = false;
+      }
+
+      mergedReviews[key] = localEntry;
+      appliedLocalCount += 1;
+    }
+
+    if (hasDirtyInlineEdit && !localDirtyOrds.has(activeInlineOrd) && liveSegByOrd.has(activeInlineOrd)) {
+      const key = String(activeInlineOrd);
+      const localEntry =
+        Object.prototype.hasOwnProperty.call(localReviews, key) &&
+        localReviews[key] &&
+        typeof localReviews[key] === "object"
+          ? localReviews[key]
+          : null;
+      const srvEntry =
+        mergedReviews[key] && typeof mergedReviews[key] === "object" ? mergedReviews[key] : null;
+      const liveSeg = liveSegByOrd.get(activeInlineOrd);
+      const sameFile = !localEntry?.filename || !liveSeg?.filename || localEntry.filename === liveSeg.filename;
+      if (sameFile && srvEntry) {
+        const nextEntry = JSON.parse(JSON.stringify(srvEntry));
+        const isPartial = (localEntry?.label ?? srvEntry.label) === "partial";
+        if (isPartial) {
+          if (localEntry && Object.prototype.hasOwnProperty.call(localEntry, "partial_text")) {
+            nextEntry.partial_text = localEntry.partial_text;
+          } else {
+            delete nextEntry.partial_text;
+          }
+          if (localEntry && Array.isArray(localEntry.partial_texts)) {
+            nextEntry.partial_texts = JSON.parse(JSON.stringify(localEntry.partial_texts));
+          } else {
+            delete nextEntry.partial_texts;
+          }
+          if (localEntry?.partial_stt_auto) {
+            nextEntry.partial_stt_auto = true;
+          } else {
+            delete nextEntry.partial_stt_auto;
+          }
+        } else {
+          if (localEntry && Object.prototype.hasOwnProperty.call(localEntry, "revised_text")) {
+            nextEntry.revised_text = localEntry.revised_text;
+          } else {
+            delete nextEntry.revised_text;
+          }
+          if (localEntry?.boundary_stt_auto) {
+            nextEntry.boundary_stt_auto = true;
+          } else {
+            delete nextEntry.boundary_stt_auto;
+          }
+        }
+        const resolvedEntry = _hasDraftPayload(nextEntry) ? nextEntry : undefined;
+        if (JSON.stringify(resolvedEntry ?? null) !== JSON.stringify(srvEntry ?? null)) {
+          if (resolvedEntry === undefined) {
+            delete mergedReviews[key];
+          } else {
+            mergedReviews[key] = resolvedEntry;
+          }
+          _markReviewDirty(activeInlineOrd);
+          appliedLocalCount += 1;
+        }
+      }
+    }
+
+    const prevSegsBeforeMerge = Array.isArray(state.detail?.segments) ? state.detail.segments : [];
+    const prevSelectedOrdinals = new Set();
+    let prevAnchorOrdinal = null;
+    if (preserveSelection) {
+      for (const idx of state.selectedSegIndices) {
+        const s = prevSegsBeforeMerge[idx];
+        if (s && s.ordinal != null) prevSelectedOrdinals.add(Number(s.ordinal));
+      }
+      if (state.lastAnchorSegIdx >= 0 && prevSegsBeforeMerge[state.lastAnchorSegIdx]?.ordinal != null) {
+        prevAnchorOrdinal = Number(prevSegsBeforeMerge[state.lastAnchorSegIdx].ordinal);
+      }
+    }
+
+    const prevSegIdx = state.currentSegIndex;
+    const curSegBefore = _seg();
+    const prevOrdBefore =
+      curSegBefore && curSegBefore.ordinal != null ? Number(curSegBefore.ordinal) : null;
+    const prevAudioPath = curSegBefore
+      ? String(curSegBefore.path || curSegBefore.file || curSegBefore.audio_file || "")
+      : "";
+    const prevRelPath = curSegBefore ? String(curSegBefore.relative || "") : "";
+    const targetKeepOrd = keepOrdinal ?? (curSegBefore ? curSegBefore.ordinal : null);
+
+    // Keep state.detail.reviews as the true server baseline until merged local edits are confirmed saved
+    const syncedDetail = {
+      ...(state.detail && typeof state.detail === "object" ? state.detail : {}),
+      ...latestDetail,
+      segments: nextSegments,
+      speakers: nextSpeakers,
+      reviews: serverReviews,
+    };
+
+    state.detailReqSeq += 1;
+    state.detail = syncedDetail;
+    state.reviews = mergedReviews;
+    _reconcileSttTrackingOnDetail(prevSegsBeforeMerge, nextSegments, state.currentBatch);
+    const prevInlineSeg = hasOpenInlineEdit
+      ? prevSegsBeforeMerge.find((s) => Number(s.ordinal) === activeInlineOrd) || null
+      : null;
+    const nextInlineSeg = hasOpenInlineEdit ? liveSegByOrd.get(activeInlineOrd) || null : null;
+    const inlineSameSeg = Boolean(
+      nextInlineSeg &&
+        (!prevInlineSeg?.filename || !nextInlineSeg.filename || prevInlineSeg.filename === nextInlineSeg.filename)
+    );
+    if (hasOpenInlineEdit && !hasDirtyInlineEdit && inlineSameSeg) {
+      _syncCleanInlineEditFromSeg(nextInlineSeg);
+    } else if (hasOpenInlineEdit && !inlineSameSeg) {
+      _clearInlineEditState();
+    }
+    if (Object.prototype.hasOwnProperty.call(latestDetail, "review_revision")) {
+      state.reviewRevision = _normalizeReviewRevision(latestDetail.review_revision);
+    }
+    if (
+      latestDetail.seed_overrides &&
+      typeof latestDetail.seed_overrides === "object" &&
+      pendingSeedSaves === 0
+    ) {
+      state.seedOverrides = JSON.parse(JSON.stringify(latestDetail.seed_overrides));
+    } else if (pendingSeedSaves > 0 && Array.isArray(syncedDetail.segments)) {
+      for (const s of syncedDetail.segments) {
+        const k = String(s.ordinal);
+        if (Object.prototype.hasOwnProperty.call(state.seedOverrides, k)) {
+          s.is_seed = Boolean(state.seedOverrides[k]);
+        }
+      }
+    }
+    if (latestDetail.regroup_pending === true) {
+      state.seedMode = false;
+      if (state.filter === "seeds") state.filter = "all";
+      if (state.markMode) _setToolMode(null);
+    }
+
+    const prevSpeakerBeforeSync = state.activeSpeaker;
+    if (!keepSpeaker || !_isValidActiveSpeaker(state.activeSpeaker, syncedDetail)) {
+      _setSpeakerFilter("all", "");
+    }
+    const speakerUnchanged = prevSpeakerBeforeSync === state.activeSpeaker;
+    const nextSegs = syncedDetail.segments || [];
+    state.selectedSegIndices.clear();
+    state.lastAnchorSegIdx = -1;
+    if (preserveSelection && speakerUnchanged && (prevSelectedOrdinals.size > 0 || prevAnchorOrdinal !== null)) {
+      const ordToIdx = new Map();
+      for (let i = 0; i < nextSegs.length; i++) {
+        if (nextSegs[i]?.ordinal != null) ordToIdx.set(Number(nextSegs[i].ordinal), i);
+      }
+      for (const ord of prevSelectedOrdinals) {
+        const mapped = ordToIdx.get(ord);
+        if (mapped !== undefined && (!state.activeSpeaker || _segMatchesActiveSpeaker(nextSegs[mapped]))) {
+          state.selectedSegIndices.add(mapped);
+        }
+      }
+      if (
+        prevAnchorOrdinal !== null &&
+        (prevSelectedOrdinals.size === 0 || state.selectedSegIndices.size > 0) &&
+        ordToIdx.has(prevAnchorOrdinal)
+      ) {
+        const mappedAnchor = ordToIdx.get(prevAnchorOrdinal);
+        if (!state.activeSpeaker || _segMatchesActiveSpeaker(nextSegs[mappedAnchor])) {
+          state.lastAnchorSegIdx = mappedAnchor;
+        }
+      }
+    }
+    if (!preserveUndo) {
+      state.undoStack = [];
+    } else {
+      _syncStructureUndoStack(latestDetail);
+    }
+
+    _syncExportSpeakerState({ preserveManual: speakerUnchanged });
+    _renderSpeakerStrip();
+    _renderFilterChips();
+    _renderExportFooter();
+    _renderMultiSelectBar();
+    _rebuildFiltered(true);
+
+    let nextIdx = -1;
+    if (targetKeepOrd != null) {
+      nextIdx = nextSegs.findIndex((s) => Number(s.ordinal) === Number(targetKeepOrd));
+    }
+    if (nextIdx >= 0 && state.filteredIndices.includes(nextIdx)) {
+      state.currentSegIndex = nextIdx;
+    } else if (
+      state.filteredIndices.length > 0 &&
+      !state.filteredIndices.includes(state.currentSegIndex)
+    ) {
+      state.currentSegIndex = state.filteredIndices[0];
+    } else if (!state.filteredIndices.length) {
+      state.currentSegIndex = -1;
+    }
+
+    const curSegAfter = _seg();
+    const nextOrdAfter =
+      curSegAfter && curSegAfter.ordinal != null ? Number(curSegAfter.ordinal) : null;
+    const nextAudioPath = curSegAfter
+      ? String(curSegAfter.path || curSegAfter.file || curSegAfter.audio_file || "")
+      : "";
+    const nextRelPath = curSegAfter ? String(curSegAfter.relative || "") : "";
+    const selectionChanged =
+      state.currentSegIndex !== prevSegIdx ||
+      nextOrdAfter !== prevOrdBefore ||
+      nextAudioPath !== prevAudioPath ||
+      nextRelPath !== prevRelPath;
+    const deckOutOfSync = Boolean(
+      curSegAfter && nextAudioPath && deck.path && String(deck.path) !== nextAudioPath
+    );
+    const keepFocusedTranscript = Boolean(
+      state.inlineEditOrd !== null &&
+        inlineSameSeg &&
+        !selectionChanged
+    );
+    if (state.inlineEditOrd !== null && !keepFocusedTranscript) {
+      _clearInlineEditState();
+    }
+    if (!curSegAfter) {
+      _syncActiveSegmentView(-1, { autoPlay: false, resetTranscriptDirty: true });
+    } else if (selectionChanged || deckOutOfSync) {
+      _syncActiveSegmentView(state.currentSegIndex, {
+        autoPlay: false,
+        keepFocusedTranscript,
+        resetTranscriptDirty: selectionChanged,
+      });
+    } else {
+      if (!keepFocusedTranscript) {
+        _renderDeck();
+      } else {
+        _renderVirtualRows();
+        _syncSegmentOpButtons();
+      }
+      const revAfter = _rev(curSegAfter) || {};
+      const adjAfter =
+        revAfter.boundary_adjust && typeof revAfter.boundary_adjust === "object"
+          ? revAfter.boundary_adjust
+          : {};
+      deck.setBoundaryDeltas?.(Number(adjAfter.left_delta || 0), Number(adjAfter.right_delta || 0));
+      deck.setIntervals?.(_getIntervals(revAfter));
+      _renderSpanBar();
+    }
+
+    return {
+      mergedReviews,
+      hasLocalDirty:
+        appliedLocalCount > 0 || state.dirtyReviewOrds.size > 0 || state.manualTextVersions.size > 0,
+      droppedCount,
+    };
+  }
+
+  async function saveReviewsNow(silent = false, { commitInline = false } = {}) {
+    if (commitInline && state.inlineEditOrd !== null) {
+      _commitInlineEdit({ scheduleSave: false });
+    }
     if (state.saveTimer) {
       clearTimeout(state.saveTimer);
       state.saveTimer = null;
@@ -1765,6 +2771,7 @@ export function initReviewView(container, ctx) {
           enqueuedDirtySeq > 0 &&
           state.reviewSavedSeq >= state.reviewDirtySeq &&
           state.manualTextVersions.size === 0 &&
+          state.dirtyReviewOrds.size === 0 &&
           state.transcriptSavedSeq >= state.transcriptDraftSeq
         ) {
           if (!state.saveTimer && pendingReviewSaves <= 1 && !_isReviewDirty()) {
@@ -1773,81 +2780,142 @@ export function initReviewView(container, ctx) {
           return true;
         }
 
-        const payloadReviews = JSON.parse(JSON.stringify(state.reviews || {}));
-        const snapshotDirtySeq = state.reviewDirtySeq;
-        const snapshotDraftSeq = state.transcriptDraftSeq;
-        const manualTextOrdinals = [];
-        for (const [ord, ver] of state.manualTextVersions.entries()) {
-          if (ver <= snapshotDirtySeq) {
-            manualTextOrdinals.push(ord);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (state.currentBatch !== batchName) {
+            return false;
           }
-        }
-        const savedOrdRaw = state.transcriptDraftOrd ?? state.transcriptDirtyOrd;
-        let savedTranscriptSnapshot = null;
-        if (savedOrdRaw !== null && savedOrdRaw !== undefined) {
-          const savedOrd = Number(savedOrdRaw);
-          const savedKey = String(savedOrdRaw);
-          const savedRev = payloadReviews[savedKey];
-          if (Number.isFinite(savedOrd) && savedRev && typeof savedRev === "object") {
-            const seg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === savedOrd);
-            const savedFilename = String(savedRev.filename || seg?.filename || "");
-            const field = savedRev.label === "partial" ? "partial_text" : "revised_text";
-            if (
-              Object.prototype.hasOwnProperty.call(savedRev, field) &&
-              savedRev[field] !== undefined &&
-              savedRev[field] !== null
-            ) {
-              savedTranscriptSnapshot = {
-                ordinal: savedOrd,
-                filename: savedFilename,
-                field,
-                value: savedRev[field],
-              };
-            }
-          }
-        }
-
-        await api.post(`/api/batches/${encodeURIComponent(batchName)}/review`, {
-          reviews: payloadReviews,
-          manual_text_ordinals: manualTextOrdinals,
-        });
-        if (state.currentBatch === batchName) {
-          state.reviewSavedSeq = Math.max(state.reviewSavedSeq, snapshotDirtySeq);
-          state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, snapshotDraftSeq);
-          for (const [ord, ver] of [...state.manualTextVersions.entries()]) {
+          const payloadReviews = JSON.parse(JSON.stringify(state.reviews || {}));
+          const snapshotDirtySeq = state.reviewDirtySeq;
+          const snapshotDraftSeq = state.transcriptDraftSeq;
+          const manualTextOrdinals = [];
+          for (const [ord, ver] of state.manualTextVersions.entries()) {
             if (ver <= snapshotDirtySeq) {
-              state.manualTextVersions.delete(ord);
+              manualTextOrdinals.push(ord);
             }
           }
-          if (state.transcriptDraftSeq === state.transcriptSavedSeq) {
-            state.transcriptDirtyOrd = null;
-            state.transcriptDraftOrd = null;
-          }
-          state.reviewSaveSeq += 1;
-          if (savedTranscriptSnapshot) {
-            const recentKey = `${savedTranscriptSnapshot.ordinal}\0${savedTranscriptSnapshot.filename}`;
-            if (state.recentSavedTranscripts.has(recentKey)) {
-              state.recentSavedTranscripts.delete(recentKey);
+          const savedOrdRaw = state.transcriptDraftOrd ?? state.transcriptDirtyOrd;
+          let savedTranscriptSnapshot = null;
+          if (savedOrdRaw !== null && savedOrdRaw !== undefined) {
+            const savedOrd = Number(savedOrdRaw);
+            const savedKey = String(savedOrdRaw);
+            const savedRev = payloadReviews[savedKey];
+            if (Number.isFinite(savedOrd) && savedRev && typeof savedRev === "object") {
+              const seg = (state.detail?.segments || []).find((s) => Number(s.ordinal) === savedOrd);
+              const savedFilename = String(savedRev.filename || seg?.filename || "");
+              const field = savedRev.label === "partial" ? "partial_text" : "revised_text";
+              if (
+                Object.prototype.hasOwnProperty.call(savedRev, field) &&
+                savedRev[field] !== undefined &&
+                savedRev[field] !== null
+              ) {
+                savedTranscriptSnapshot = {
+                  ordinal: savedOrd,
+                  filename: savedFilename,
+                  field,
+                  value: savedRev[field],
+                };
+              }
             }
-            state.recentSavedTranscripts.set(recentKey, {
-              ordinal: savedTranscriptSnapshot.ordinal,
-              filename: savedTranscriptSnapshot.filename,
-              field: savedTranscriptSnapshot.field,
-              value: savedTranscriptSnapshot.value,
-              saveSeq: state.reviewSaveSeq,
-            });
-            while (state.recentSavedTranscripts.size > 64) {
-              const oldestKey = state.recentSavedTranscripts.keys().next().value;
-              if (oldestKey === undefined) break;
-              state.recentSavedTranscripts.delete(oldestKey);
-            }
           }
-          if (!state.saveTimer && pendingReviewSaves <= 1 && !_isReviewDirty()) {
-            _setSaveIndicator("saved", "已自动保存");
+
+          const postBody = {
+            reviews: payloadReviews,
+            manual_text_ordinals: manualTextOrdinals,
+          };
+          if (state.reviewRevision !== null) {
+            postBody.base_revision = state.reviewRevision;
+          }
+
+          try {
+            const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/review`, postBody);
+            if (state.currentBatch === batchName) {
+              if (res && typeof res === "object" && Object.prototype.hasOwnProperty.call(res, "review_revision")) {
+                state.reviewRevision = _normalizeReviewRevision(res.review_revision);
+              }
+              state.reviewSavedSeq = Math.max(state.reviewSavedSeq, snapshotDirtySeq);
+              state.transcriptSavedSeq = Math.max(state.transcriptSavedSeq, snapshotDraftSeq);
+              for (const [ord, ver] of [...state.manualTextVersions.entries()]) {
+                if (ver <= snapshotDirtySeq) {
+                  state.manualTextVersions.delete(ord);
+                }
+              }
+              _clearDirtyReviewOrdsUpTo(snapshotDirtySeq);
+              if (state.transcriptDraftSeq === state.transcriptSavedSeq) {
+                state.transcriptDirtyOrd = null;
+                state.transcriptDraftOrd = null;
+              }
+              if (state.detail) {
+                state.detail.reviews = JSON.parse(JSON.stringify(payloadReviews));
+              }
+              if (Array.isArray(res?.auto_seed_ordinals)) {
+                _applyAutoSeedOrdinals(res.auto_seed_ordinals);
+              }
+              state.reviewSaveSeq += 1;
+              if (savedTranscriptSnapshot) {
+                const recentKey = `${savedTranscriptSnapshot.ordinal}\0${savedTranscriptSnapshot.filename}`;
+                if (state.recentSavedTranscripts.has(recentKey)) {
+                  state.recentSavedTranscripts.delete(recentKey);
+                }
+                state.recentSavedTranscripts.set(recentKey, {
+                  ordinal: savedTranscriptSnapshot.ordinal,
+                  filename: savedTranscriptSnapshot.filename,
+                  field: savedTranscriptSnapshot.field,
+                  value: savedTranscriptSnapshot.value,
+                  saveSeq: state.reviewSaveSeq,
+                });
+                while (state.recentSavedTranscripts.size > 64) {
+                  const oldestKey = state.recentSavedTranscripts.keys().next().value;
+                  if (oldestKey === undefined) break;
+                  state.recentSavedTranscripts.delete(oldestKey);
+                }
+              }
+              if (!state.saveTimer && pendingReviewSaves <= 1 && !_isReviewDirty()) {
+                _setSaveIndicator("saved", "已自动保存");
+              }
+            }
+            if (!silent) toast.success("标注已保存");
+            return true;
+          } catch (err) {
+            if (_isReviewConflictError(err)) {
+              if (attempt === 0 && state.currentBatch === batchName) {
+                const latestDetail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
+                if (state.currentBatch !== batchName) {
+                  return false;
+                }
+                const mergeInfo = _mergeServerDetailWithLocalDirty(latestDetail, {
+                  keepSpeaker: true,
+                  keepOrdinal: _seg()?.ordinal ?? null,
+                  preserveUndo: true,
+                  preserveSelection: true,
+                });
+                if (!Object.prototype.hasOwnProperty.call(latestDetail || {}, "review_revision")) {
+                  const errRev = _normalizeReviewRevision(
+                    err.review_revision ?? err.payload?.review_revision ?? err.data?.review_revision
+                  );
+                  if (errRev !== null) {
+                    state.reviewRevision = errRev;
+                  }
+                }
+                if (mergeInfo.droppedCount > 0) {
+                  toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+                }
+                if (_isRegroupPending()) {
+                  _setSaveIndicator("error", "重整待完成");
+                  toast.warn(REGROUP_PENDING_HINT);
+                  return false;
+                }
+                continue;
+              }
+              if (state.currentBatch === batchName) {
+                _setSaveIndicator("error", "保存冲突");
+              }
+              toast.error("标注保存冲突：后台仍在修改该批次，已保留本地未保存修改，请稍后重试保存", 6000);
+              return false;
+            }
+            throw err;
           }
         }
-        if (!silent) toast.success("标注已保存");
-        return true;
+        return false;
       } catch (err) {
         if (state.currentBatch === batchName) {
           _setSaveIndicator("error", "保存失败");
@@ -1864,10 +2932,13 @@ export function initReviewView(container, ctx) {
     return next;
   }
 
-  async function flushPendingSave() {
+  async function flushPendingSave({ commitInline = true } = {}) {
+    if (commitInline && state.inlineEditOrd !== null) {
+      _commitInlineEdit({ scheduleSave: false });
+    }
     if (!state.currentBatch) return true;
     if (state.saveTimer) {
-      return await saveReviewsNow(true);
+      return await saveReviewsNow(true, { commitInline });
     }
     if (pendingReviewSaves > 0) {
       let ok = false;
@@ -1878,11 +2949,11 @@ export function initReviewView(container, ctx) {
       }
       if (!ok) return false;
       if (state.saveTimer) {
-        return await saveReviewsNow(true);
+        return await saveReviewsNow(true, { commitInline });
       }
     }
     if (_isReviewDirty()) {
-      return await saveReviewsNow(true);
+      return await saveReviewsNow(true, { commitInline });
     }
     return true;
   }
@@ -1900,6 +2971,7 @@ export function initReviewView(container, ctx) {
       accepted_count: batch.accepted_count ?? null,
       speaker_count: batch.speaker_count ?? null,
       incomplete: Boolean(batch.incomplete),
+      regroup_pending: Boolean(batch.regroup_pending),
       reviewed_count: batch.reviewed_count ?? null,
       exportable_reviewed_count: batch.exportable_reviewed_count ?? null,
       accepted_reviewable_count: batch.accepted_reviewable_count ?? null,
@@ -1926,6 +2998,7 @@ export function initReviewView(container, ctx) {
     }
     const sel = container.querySelector("#rev-batch-sel");
     if (!state.batches.length) {
+      _closeActiveReviewModal();
       sel.innerHTML = `<option value="">暂无批次</option><option value="__import__">+ 导入本地音频目录…</option>`;
       sel.value = "";
       state.currentBatch = "";
@@ -1933,6 +3006,7 @@ export function initReviewView(container, ctx) {
       state.detail = null;
       state.reviews = {};
       state.seedOverrides = {};
+      _setSpeakerFilter("all", "");
       state.undoStack = [];
       state.seedMode = false;
       if (state.filter === "seeds") state.filter = "all";
@@ -1944,13 +3018,24 @@ export function initReviewView(container, ctx) {
       state.hoveredNeighborSegIdx = -1;
       state.transcriptDirtyOrd = null;
       state.transcriptDraftOrd = null;
+      _clearInlineEditState();
       state.transcriptSavedSeq = state.transcriptDraftSeq;
       state.reviewSavedSeq = state.reviewDirtySeq;
+      state.reviewRevision = null;
+      _clearAllDirtyReviewOrds();
       state.detailReqSeq += 1;
       state.recentSavedTranscripts.clear();
       state.manualTextVersions.clear();
       _resetSeedSaveTracking();
       _clearAllAutoEditSttTimers({ clearTracking: true });
+      state.exportSpeakerManual = false;
+      state.exportLangManual = false;
+      const spkInputEmpty = container.querySelector("#exp-speaker");
+      if (spkInputEmpty) spkInputEmpty.value = "";
+      const onlyChkEmpty = container.querySelector("#exp-only-spk");
+      if (onlyChkEmpty) onlyChkEmpty.checked = false;
+      const expLangEmpty = container.querySelector("#exp-lang");
+      if (expLangEmpty) expLangEmpty.value = "auto";
       _syncVideoSource(null);
       deck.setNeighbors([]);
       _renderAll();
@@ -1967,7 +3052,7 @@ export function initReviewView(container, ctx) {
         .map((b) => {
           const modeTag = BATCH_MODE_LABELS[b.mode] || "单角色";
           const spkStr = b.speaker_count ? ` · ${b.speaker_count}人` : "";
-          const flags = `${b.has_review ? " · 已审" : ""}${b.incomplete ? " · 未完" : ""}`;
+          const flags = `${b.has_review ? " · 已审" : ""}${b.incomplete ? " · 未完" : ""}${b.regroup_pending ? " · 待重整" : ""}`;
           return `<option value="${escapeHtml(b.name)}" ${b.name === targetName ? "selected" : ""}>${escapeHtml(b.name)} [${modeTag} · ${b.accepted_count || 0}句${spkStr}]${flags}</option>`;
         })
         .join("") + `<option value="__import__">+ 导入本地音频目录…</option>`;
@@ -2142,37 +3227,129 @@ export function initReviewView(container, ctx) {
     return Boolean(normLocal && normEvent && normLocal === normEvent);
   }
 
-  function _segSttKey(seg) {
+  function _normSttPath(v) {
+    return String(v || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  }
+
+  function _segSttPath(seg) {
     if (!seg || typeof seg !== "object") return "";
-    const p = String(seg.relative || seg.audio_file || seg.path || seg.file || "").replace(/\\/g, "/");
+    const p = _normSttPath(seg.relative || seg.audio_file || seg.path || seg.file || "");
     if (p) return p;
-    if (seg.filename) return `file:${seg.filename}`;
-    return seg.ordinal != null ? `ord:${seg.ordinal}` : "";
+    return seg.filename ? `file:${String(seg.filename).trim()}` : "";
   }
 
-  function _eventSttKey(ev) {
+  function _sttOrdKey(ord, batchId = state.currentBatch) {
+    const ordNum = Number(ord);
+    if (ord == null || String(ord).trim() === "" || !Number.isFinite(ordNum)) return "";
+    const b = String(batchId ?? state.currentBatch ?? "").trim();
+    return `${b}\0ord:${ordNum}`;
+  }
+
+  function _parseSttKey(key) {
+    if (!key || typeof key !== "string") return { batch: "", path: "", ordinal: null };
+    if (key.includes("\0")) {
+      const parts = key.split("\0");
+      if (parts.length >= 3) {
+        const ordNum = Number(parts[2]);
+        return {
+          batch: parts[0],
+          path: parts[1],
+          ordinal: parts[2] !== "" && Number.isFinite(ordNum) ? ordNum : null,
+        };
+      }
+      if (parts.length === 2) {
+        if (parts[1].startsWith("ord:")) {
+          const ordNum = Number(parts[1].slice(4));
+          return { batch: parts[0], path: "", ordinal: Number.isFinite(ordNum) ? ordNum : null };
+        }
+        return { batch: parts[0], path: parts[1], ordinal: null };
+      }
+    }
+    if (key.startsWith("ord:")) {
+      const ordNum = Number(key.slice(4));
+      return { batch: "", path: "", ordinal: Number.isFinite(ordNum) ? ordNum : null };
+    }
+    return { batch: "", path: _normSttPath(key), ordinal: null };
+  }
+
+  function _segSttKey(seg, batchId = state.currentBatch) {
+    if (!seg || typeof seg !== "object") return "";
+    const b = String(batchId ?? state.currentBatch ?? "").trim();
+    const p = _segSttPath(seg);
+    const hasOrd =
+      seg.ordinal != null && String(seg.ordinal).trim() !== "" && Number.isFinite(Number(seg.ordinal));
+    const ord = hasOrd ? Number(seg.ordinal) : null;
+    if (p) {
+      return ord !== null ? `${b}\0${p}\0${ord}` : `${b}\0${p}`;
+    }
+    return ord !== null ? `${b}\0ord:${ord}` : "";
+  }
+
+  function _eventSttKey(ev, batchId = null) {
     if (!ev || typeof ev !== "object") return "";
-    const p = String(ev.audio_file || "").replace(/\\/g, "/");
-    if (p) return p;
-    return ev.ordinal != null ? `ord:${ev.ordinal}` : "";
+    const b = String(batchId ?? ev.batch ?? state.currentBatch ?? "").trim();
+    const p = _normSttPath(ev.audio_file || "");
+    const hasOrd =
+      ev.ordinal != null && String(ev.ordinal).trim() !== "" && Number.isFinite(Number(ev.ordinal));
+    const ord = hasOrd ? Number(ev.ordinal) : null;
+    if (p) {
+      return ord !== null ? `${b}\0${p}\0${ord}` : `${b}\0${p}`;
+    }
+    return ord !== null ? `${b}\0ord:${ord}` : "";
   }
 
-  function _resolveSegSttKey(segOrKey) {
+  function _resolveSegSttKey(segOrKey, batchId = state.currentBatch) {
     if (!segOrKey) return "";
     if (typeof segOrKey === "string") return segOrKey;
-    if (typeof segOrKey === "object") return _segSttKey(segOrKey);
+    if (typeof segOrKey === "object") return _segSttKey(segOrKey, batchId);
     const ord = Number(segOrKey);
     if (!Number.isFinite(ord)) return "";
     const live = (state.detail?.segments || []).find((s) => Number(s.ordinal) === ord);
-    return live ? _segSttKey(live) : `ord:${ord}`;
+    return live ? _segSttKey(live, batchId) : _sttOrdKey(ord, batchId);
   }
 
-  function _locateLiveSegByKey(segKey, fallbackOrd = null, fallbackFilename = "") {
+  function _isUniqueSegPath(seg, segs = state.detail?.segments) {
+    const p = _segSttPath(seg);
+    if (!p || !Array.isArray(segs)) return false;
+    let count = 0;
+    for (const s of segs) {
+      if (_segSttPath(s) === p) {
+        count += 1;
+        if (count > 1) return false;
+      }
+    }
+    return count === 1;
+  }
+
+  function _locateLiveSegByKey(
+    segKey,
+    fallbackOrd = null,
+    fallbackFilename = "",
+    { allowPathMigration = true } = {}
+  ) {
     const segs = state.detail?.segments;
     if (!Array.isArray(segs)) return null;
     if (segKey) {
       const byKey = segs.find((s) => _segSttKey(s) === segKey);
       if (byKey) return byKey;
+
+      const parsed = _parseSttKey(segKey);
+      const curBatch = String(state.currentBatch || "").trim();
+      if (parsed.batch && curBatch && parsed.batch !== curBatch) return null;
+
+      if (parsed.path && parsed.ordinal !== null) {
+        const byPathAndOrd = segs.find(
+          (s) => _segSttPath(s) === parsed.path && Number(s.ordinal) === parsed.ordinal
+        );
+        if (byPathAndOrd) return byPathAndOrd;
+      }
+
+      if (parsed.path) {
+        const byPath = segs.filter((s) => _segSttPath(s) === parsed.path);
+        if (allowPathMigration && byPath.length === 1) return byPath[0];
+        if (byPath.length >= 1) return null;
+        if (parsed.path.includes("/")) return null;
+      }
     }
     if (fallbackOrd != null && Number.isFinite(Number(fallbackOrd)) && fallbackFilename) {
       const ordNum = Number(fallbackOrd);
@@ -2181,21 +3358,206 @@ export function initReviewView(container, ctx) {
     return null;
   }
 
-  function _cacheRecentSttEvent(ev, { blockedManual = false } = {}) {
+  function _deleteRecentSttForSeg(seg, fallbackOrd = null, eventKey = "") {
+    if (eventKey) state.recentSttByFile.delete(eventKey);
+    const segKey = seg ? _segSttKey(seg) : "";
+    if (segKey) state.recentSttByFile.delete(segKey);
+    const ordVal = seg?.ordinal ?? fallbackOrd;
+    if (ordVal != null && String(ordVal).trim() !== "" && Number.isFinite(Number(ordVal))) {
+      const ordKey = _sttOrdKey(ordVal);
+      if (ordKey) state.recentSttByFile.delete(ordKey);
+      state.recentSttByFile.delete(`ord:${Number(ordVal)}`);
+    }
+    if (seg) {
+      const p = _segSttPath(seg);
+      const b = String(state.currentBatch || "").trim();
+      if (p) {
+        const samePathCount = (state.detail?.segments || []).filter((s) => _segSttPath(s) === p).length;
+        if (samePathCount <= 1) {
+          state.recentSttByFile.delete(`${b}\0${p}`);
+        }
+      }
+    }
+  }
+
+  function _cacheRecentSttEvent(ev, { blockedManual = false, manualTrigger = false } = {}) {
     const cacheKey = _eventSttKey(ev);
     if (!cacheKey) return;
     const now = Date.now();
     for (const [k, rec] of state.recentSttByFile.entries()) {
-      if (now - rec.ts > 15000 || rec.ev?.batch !== state.currentBatch) {
+      const recBatch = rec.batch || rec.ev?.batch;
+      if (
+        now - rec.ts > 15000 ||
+        (recBatch !== state.currentBatch && (!state.loadingBatch || recBatch !== state.loadingBatch))
+      ) {
         state.recentSttByFile.delete(k);
       }
     }
     state.recentSttByFile.set(cacheKey, {
       ev,
+      batch: ev.batch || state.currentBatch,
       ts: now,
       draftSeq: state.transcriptDraftSeq,
       blockedManual: Boolean(blockedManual),
+      manualTrigger: Boolean(manualTrigger),
     });
+  }
+
+  function _clearManualTranscriptTracking(ordNum, { fields = null } = {}) {
+    if (!Number.isFinite(ordNum)) return;
+    state.manualTextVersions.delete(ordNum);
+    if (state.transcriptDirtyOrd !== null && Number(state.transcriptDirtyOrd) === ordNum) {
+      state.transcriptDirtyOrd = null;
+    }
+    if (state.transcriptDraftOrd !== null && Number(state.transcriptDraftOrd) === ordNum) {
+      state.transcriptDraftOrd = null;
+    }
+    for (const [recentKey, recentEntry] of [...state.recentSavedTranscripts.entries()]) {
+      if (
+        recentEntry &&
+        Number(recentEntry.ordinal) === ordNum &&
+        (!fields || fields.includes(recentEntry.field))
+      ) {
+        state.recentSavedTranscripts.delete(recentKey);
+      }
+    }
+  }
+
+  function _invalidateEditTextForSigChange(rev, seg = null, { keepRevisedText = false } = {}) {
+    if (!rev || typeof rev !== "object") return;
+    const isPartial = rev.label === "partial";
+    if (!keepRevisedText) {
+      delete rev.revised_text;
+      delete rev.boundary_stt_auto;
+    }
+    if (isPartial) {
+      rev.partial_text = "";
+    } else {
+      delete rev.partial_text;
+    }
+    delete rev.partial_texts;
+    delete rev.partial_stt_auto;
+    delete rev.stt_edit_sig;
+    const curSig = _sttEditSignature(rev);
+    if (rev.language_sig && !_sttEditSigMatches(curSig, rev.language_sig)) {
+      delete rev.language;
+      delete rev.language_sig;
+    }
+    const ordNum = Number(seg?.ordinal ?? rev.ordinal);
+    _clearManualTranscriptTracking(ordNum, {
+      fields: keepRevisedText ? ["partial_text"] : ["revised_text", "partial_text"],
+    });
+  }
+
+  function _clearUneditedRevisedOverride(ordStr, segOrd, filename, { clearAny = false } = {}) {
+    let cleared = false;
+    const clearEntry = (map) => {
+      if (!map || typeof map !== "object") return;
+      const entry = map[ordStr];
+      if (!entry || (!clearAny && !entry.boundary_stt_auto) || _sttEditSignature(entry)) return;
+      if (
+        entry.revised_text !== undefined ||
+        entry.boundary_stt_auto !== undefined ||
+        entry.stt_edit_sig !== undefined
+      ) {
+        delete entry.revised_text;
+        delete entry.boundary_stt_auto;
+        delete entry.stt_edit_sig;
+        if (!_hasDraftPayload(entry)) {
+          delete map[ordStr];
+        }
+        cleared = true;
+      }
+    };
+    clearEntry(state.reviews);
+    clearEntry(state.detail?.reviews);
+    const hasEditSig = Boolean(
+      _sttEditSignature(state.reviews[ordStr]) || _sttEditSignature(state.detail?.reviews?.[ordStr])
+    );
+    if (!hasEditSig && (clearAny || cleared)) {
+      const recentSttKey = `${segOrd}\0${String(filename || "")}`;
+      const existingRecent = state.recentSavedTranscripts.get(recentSttKey);
+      if (existingRecent && existingRecent.field === "revised_text") {
+        state.recentSavedTranscripts.delete(recentSttKey);
+      }
+    }
+    return cleared;
+  }
+
+  function _reconcileSttTrackingOnDetail(prevSegs, nextSegs, batchName) {
+    const liveKeys = new Set();
+    const nextByPath = new Map();
+    for (const s of nextSegs || []) {
+      const k = _segSttKey(s, batchName);
+      if (k) liveKeys.add(k);
+      const p = _segSttPath(s);
+      if (p) {
+        if (!nextByPath.has(p)) nextByPath.set(p, []);
+        nextByPath.get(p).push(s);
+      }
+    }
+    const prevPathCounts = new Map();
+    for (const s of prevSegs || []) {
+      const p = _segSttPath(s);
+      if (p) prevPathCounts.set(p, (prevPathCounts.get(p) || 0) + 1);
+    }
+    const resolveMigratedSeg = (oldKey) => {
+      if (liveKeys.has(oldKey)) return null;
+      const parsed = _parseSttKey(oldKey);
+      if (!parsed.path) return null;
+      if (parsed.batch && parsed.batch !== batchName) return null;
+      if ((prevPathCounts.get(parsed.path) || 0) > 1) return null;
+      const candidates = nextByPath.get(parsed.path);
+      if (!candidates || candidates.length !== 1) return null;
+      const nextSeg = candidates[0];
+      const nextKey = _segSttKey(nextSeg, batchName);
+      return nextKey && nextKey !== oldKey ? { nextSeg, nextKey } : null;
+    };
+    const reconcileMap = (map, { keepOrdKeys = false } = {}) => {
+      for (const [key, val] of [...map.entries()]) {
+        if (liveKeys.has(key)) continue;
+        if (keepOrdKeys) {
+          const parsed = _parseSttKey(key);
+          if (!parsed.path && parsed.ordinal !== null && (!parsed.batch || parsed.batch === batchName)) {
+            continue;
+          }
+        }
+        const migrated = resolveMigratedSeg(key);
+        map.delete(key);
+        if (migrated && !map.has(migrated.nextKey)) {
+          map.set(migrated.nextKey, val);
+        }
+      }
+    };
+    reconcileMap(state.autoSttPending);
+    reconcileMap(state.autoSttRequestDraftSeq);
+    reconcileMap(state.sttStartPending, { keepOrdKeys: true });
+    reconcileMap(state.sttTerminalSeqBySeg, { keepOrdKeys: true });
+    reconcileMap(state.manualEditSeqBySeg);
+    for (const [key, job] of [...state.pendingAutoSttJobs.entries()]) {
+      if (liveKeys.has(key)) continue;
+      const migrated = resolveMigratedSeg(key);
+      const timer = state.autoSttTimers.get(key);
+      state.pendingAutoSttJobs.delete(key);
+      state.autoSttTimers.delete(key);
+      if (migrated && !state.pendingAutoSttJobs.has(migrated.nextKey)) {
+        job.segKey = migrated.nextKey;
+        job.fallbackOrd = Number(migrated.nextSeg.ordinal);
+        job.expectedFilename = migrated.nextSeg.filename || job.expectedFilename;
+        state.pendingAutoSttJobs.set(migrated.nextKey, job);
+        if (timer != null) state.autoSttTimers.set(migrated.nextKey, timer);
+      } else if (timer != null) {
+        window.clearTimeout(timer);
+      }
+    }
+  }
+
+  function _hasSavedManualEditText(rev) {
+    if (!rev || typeof rev !== "object") return false;
+    if (rev.label === "partial") {
+      return Boolean(String(rev.partial_text ?? "").trim()) && !rev.partial_stt_auto;
+    }
+    return Boolean(String(rev.revised_text ?? "").trim()) && !rev.boundary_stt_auto;
   }
 
   function _cancelAutoEditStt(segOrKey) {
@@ -2206,6 +3568,7 @@ export function initReviewView(container, ctx) {
       window.clearTimeout(timer);
       state.autoSttTimers.delete(key);
     }
+    state.pendingAutoSttJobs.delete(key);
   }
 
   function _clearPendingEditSttState(seg) {
@@ -2219,88 +3582,305 @@ export function initReviewView(container, ctx) {
     state.autoSttRequestDraftSeq.delete(key);
   }
 
-  function _clearAllAutoEditSttTimers({ clearTracking = false } = {}) {
+  function _clearAllAutoEditSttTimers({ clearTracking = false, clearPendingJobs = clearTracking } = {}) {
     for (const timer of state.autoSttTimers.values()) {
       window.clearTimeout(timer);
     }
     state.autoSttTimers.clear();
+    if (clearPendingJobs) {
+      state.pendingAutoSttJobs.clear();
+    }
     if (clearTracking) {
       state.autoSttRequestDraftSeq.clear();
       state.autoSttPending.clear();
+      state.sttStartPending.clear();
+      state.sttTerminalSeqBySeg.clear();
       state.manualEditSeqBySeg.clear();
     }
   }
 
-  function _scheduleAutoEditStt(seg, { delayMs = 450 } = {}) {
-    if (!seg || !state.currentBatch || _isRegroupPending()) return;
-    const batchName = state.currentBatch;
-    const segKey = _segSttKey(seg);
-    if (!segKey) return;
-    const fallbackOrd = Number(seg.ordinal);
-    const expectedFilename = seg.filename || "";
-    _cancelAutoEditStt(segKey);
+  function _isInlineEditDirtyForOrd(ordNum) {
+    if (!Number.isFinite(ordNum) || state.inlineEditOrd === null) return false;
+    if (Number(state.inlineEditOrd) !== ordNum) return false;
+    const inlineEl = _getActiveInlineEditEl();
+    const liveVal = inlineEl ? inlineEl.value : state.inlineEditDraftVal;
+    return liveVal !== state.inlineEditInitialVal;
+  }
 
-    const timerId = window.setTimeout(async () => {
-      if (state.autoSttTimers.get(segKey) === timerId) {
-        state.autoSttTimers.delete(segKey);
+  async function _runAutoEditSttJob(job, { switchingBatch = false } = {}) {
+    if (!job || state.currentBatch !== job.batchName || !state.detail) return false;
+    const {
+      mode = "edit",
+      batchName,
+      segKey,
+      fallbackOrd,
+      expectedFilename,
+      manualVersion,
+      manualEditSeq,
+      allowPathMigration = true,
+    } = job;
+    const isRaw = mode === "raw";
+    const locateOpts = { allowPathMigration };
+    const liveBefore = _locateLiveSegByKey(segKey, fallbackOrd, expectedFilename, locateOpts);
+    if (!liveBefore) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
+    const beforeOrd = Number(liveBefore.ordinal);
+    const beforeKey = _segSttKey(liveBefore, batchName) || segKey;
+    const beforeManualVersion = Number.isFinite(beforeOrd)
+      ? state.manualTextVersions.get(beforeOrd) || 0
+      : 0;
+    const beforeManualEditSeq = state.manualEditSeqBySeg.get(beforeKey) || 0;
+    if (
+      beforeManualVersion > manualVersion ||
+      beforeManualEditSeq > manualEditSeq ||
+      (isRaw && _isInlineEditDirtyForOrd(beforeOrd))
+    ) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
+    const revBefore = _rev(liveBefore);
+    if (isRaw) {
+      if (liveBefore.stt_pending || _sttEditSignature(revBefore) || !_isSegTranscriptEmpty(liveBefore)) {
+        state.pendingAutoSttJobs.delete(segKey);
+        return false;
       }
-      if (state.currentBatch !== batchName || !state.detail) return;
-      const liveBefore = _locateLiveSegByKey(segKey, fallbackOrd, expectedFilename);
-      if (!liveBefore) return;
-      if (!_sttEditSignature(_rev(liveBefore))) return;
+    } else if (!_sttEditSignature(revBefore) || _hasSavedManualEditText(revBefore)) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
 
-      const saved = await flushPendingSave();
-      if (!saved) return;
-      if (state.currentBatch !== batchName || !state.detail) return;
-      if (state.autoSttTimers.has(segKey)) return;
+    const saved = await flushPendingSave({ commitInline: Boolean(switchingBatch) });
+    if (!saved) return false;
+    if (state.currentBatch !== batchName || !state.detail) return false;
+    if (state.autoSttTimers.has(segKey)) return false;
 
-      const liveSeg = _locateLiveSegByKey(segKey, fallbackOrd, expectedFilename);
-      if (!liveSeg) return;
-      const liveOrd = Number(liveSeg.ordinal);
-      if (!Number.isFinite(liveOrd)) return;
-      const activeKey = _segSttKey(liveSeg) || segKey;
-      const sig = _sttEditSignature(_rev(liveSeg));
-      if (!sig) return;
+    const liveSeg = _locateLiveSegByKey(segKey, fallbackOrd, expectedFilename, locateOpts);
+    if (!liveSeg) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
+    const liveOrd = Number(liveSeg.ordinal);
+    if (!Number.isFinite(liveOrd)) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
+    const activeKey = _segSttKey(liveSeg, batchName) || segKey;
+    const liveOrdKey = _sttOrdKey(liveOrd, batchName);
+    const latestManualVersion = state.manualTextVersions.get(liveOrd) || 0;
+    const latestManualEditSeq = state.manualEditSeqBySeg.get(activeKey) || 0;
+    if (
+      latestManualVersion > manualVersion ||
+      latestManualEditSeq > manualEditSeq ||
+      (isRaw && _isInlineEditDirtyForOrd(liveOrd))
+    ) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
+    const liveRev = _rev(liveSeg);
+    const sig = _sttEditSignature(liveRev);
+    if (isRaw) {
+      if (liveSeg.stt_pending || sig || !_isSegTranscriptEmpty(liveSeg)) {
+        state.pendingAutoSttJobs.delete(segKey);
+        return false;
+      }
+    } else if (!sig || _hasSavedManualEditText(liveRev)) {
+      state.pendingAutoSttJobs.delete(segKey);
+      return false;
+    }
 
-      const reqToken = ++autoSttSeq;
+    state.pendingAutoSttJobs.delete(segKey);
+    const reqToken = ++autoSttSeq;
+    const startTerminalSeq = Math.max(
+      state.sttTerminalSeqBySeg.get(activeKey) || 0,
+      liveOrdKey ? state.sttTerminalSeqBySeg.get(liveOrdKey) || 0 : 0
+    );
+    state.sttStartPending.set(activeKey, reqToken);
+    if (isRaw) {
+      if (liveOrdKey) state.sttStartPending.set(liveOrdKey, reqToken);
+    } else {
       state.autoSttRequestDraftSeq.set(activeKey, state.transcriptDraftSeq);
-      state.autoSttPending.set(activeKey, { sig, token: reqToken });
+      state.autoSttPending.set(activeKey, { sig, token: reqToken, manual: false });
+    }
 
-      try {
-        const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/stt`, {
-          scope: "current",
-          ordinal: liveOrd,
-          auto: true,
-        });
-        const pending = state.autoSttPending.get(activeKey);
-        if (Number(res?.queued || 0) > 0) {
-          if (state.currentBatch !== batchName || !state.detail) return;
-          const postSeg = _locateLiveSegByKey(activeKey, liveOrd, liveSeg.filename || expectedFilename);
-          if (!postSeg) return;
-          if (
-            pending &&
-            pending.token === reqToken &&
-            _sttEditSigMatches(_sttEditSignature(_rev(postSeg)), sig)
-          ) {
+    try {
+      const postBody = isRaw
+        ? {
+            scope: "current",
+            ordinal: liveOrd,
+          }
+        : {
+            scope: "current",
+            ordinal: liveOrd,
+            auto: true,
+          };
+      const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/stt`, postBody);
+      const pending = isRaw ? null : state.autoSttPending.get(activeKey);
+      const curTermSeq = Math.max(
+        state.sttTerminalSeqBySeg.get(activeKey) || 0,
+        liveOrdKey ? state.sttTerminalSeqBySeg.get(liveOrdKey) || 0 : 0
+      );
+      const settledEarly =
+        curTermSeq > startTerminalSeq ||
+        state.sttStartPending.get(activeKey) !== reqToken ||
+        (isRaw && liveOrdKey && state.sttStartPending.get(liveOrdKey) !== reqToken);
+      if (state.sttStartPending.get(activeKey) === reqToken) {
+        state.sttStartPending.delete(activeKey);
+      }
+      if (isRaw && liveOrdKey && state.sttStartPending.get(liveOrdKey) === reqToken) {
+        state.sttStartPending.delete(liveOrdKey);
+      }
+      if (res?.needs_install) {
+        return false;
+      }
+      if (settledEarly || switchingBatch) {
+        return true;
+      }
+      if (Number(res?.queued || 0) > 0) {
+        if (state.currentBatch !== batchName || !state.detail) return false;
+        const postSeg = _locateLiveSegByKey(activeKey, liveOrd, liveSeg.filename || expectedFilename, locateOpts);
+        if (!postSeg) return false;
+        if (isRaw) {
+          if (!_sttEditSignature(_rev(postSeg)) && _isSegTranscriptEmpty(postSeg)) {
             postSeg.stt_pending = true;
             _renderVirtualRows();
-            if (_segSttKey(_seg()) === activeKey) {
+            if (_segSttKey(_seg(), batchName) === activeKey) {
               _setSaveIndicator("stt", "STT 识别中…");
             }
             _syncSttButton();
           }
-        } else if (pending && pending.token === reqToken) {
-          state.autoSttPending.delete(activeKey);
-          state.autoSttRequestDraftSeq.delete(activeKey);
+        } else if (
+          pending &&
+          pending.token === reqToken &&
+          _sttEditSigMatches(_sttEditSignature(_rev(postSeg)), sig)
+        ) {
+          postSeg.stt_pending = true;
+          _renderVirtualRows();
+          if (_segSttKey(_seg(), batchName) === activeKey) {
+            _setSaveIndicator("stt", "STT 识别中…");
+          }
+          _syncSttButton();
         }
-      } catch (err) {
+      } else if (!isRaw && pending && pending.token === reqToken) {
+        state.autoSttPending.delete(activeKey);
+        state.autoSttRequestDraftSeq.delete(activeKey);
+      }
+      return true;
+    } catch (err) {
+      if (state.sttStartPending.get(activeKey) === reqToken) {
+        state.sttStartPending.delete(activeKey);
+      }
+      if (isRaw && liveOrdKey && state.sttStartPending.get(liveOrdKey) === reqToken) {
+        state.sttStartPending.delete(liveOrdKey);
+      }
+      if (!isRaw) {
         const pending = state.autoSttPending.get(activeKey);
         if (pending && pending.token === reqToken) {
           state.autoSttPending.delete(activeKey);
           state.autoSttRequestDraftSeq.delete(activeKey);
         }
-        console.debug("[review] auto edit STT skipped:", err);
       }
+      console.debug("[review] auto edit STT skipped:", err);
+      return false;
+    }
+  }
+
+  async function _flushPendingAutoEditStt({ switchingBatch = false } = {}) {
+    if (!state.currentBatch || !state.detail || _isRegroupPending()) return [];
+    if (state.pendingAutoSttJobs.size === 0) return [];
+    _clearAllAutoEditSttTimers({ clearTracking: false, clearPendingJobs: false });
+    const batchName = state.currentBatch;
+    const jobs = [...state.pendingAutoSttJobs.values()];
+    const runs = [];
+    for (const job of jobs) {
+      if (job && job.batchName === batchName) {
+        runs.push(_runAutoEditSttJob(job, { switchingBatch }));
+      } else if (job?.segKey) {
+        state.pendingAutoSttJobs.delete(job.segKey);
+      }
+    }
+    if (!runs.length) return [];
+    return await Promise.allSettled(runs);
+  }
+
+  function _scheduleAutoEditStt(seg, { delayMs = 450 } = {}) {
+    if (!seg || !state.currentBatch || _isRegroupPending()) return;
+    if (_hasSavedManualEditText(_rev(seg))) {
+      _cancelAutoEditStt(seg);
+      return;
+    }
+    const batchName = state.currentBatch;
+    const segKey = _segSttKey(seg, batchName);
+    if (!segKey) return;
+    const fallbackOrd = Number(seg.ordinal);
+    const expectedFilename = seg.filename || "";
+    const allowPathMigration = _isUniqueSegPath(seg);
+    const manualVersion = Number.isFinite(fallbackOrd)
+      ? state.manualTextVersions.get(fallbackOrd) || 0
+      : 0;
+    const manualEditSeq = state.manualEditSeqBySeg.get(segKey) || 0;
+    _cancelAutoEditStt(segKey);
+
+    const job = {
+      mode: "edit",
+      batchName,
+      segKey,
+      fallbackOrd,
+      expectedFilename,
+      allowPathMigration,
+      manualVersion,
+      manualEditSeq,
+    };
+    state.pendingAutoSttJobs.set(segKey, job);
+
+    const timerId = window.setTimeout(async () => {
+      if (state.autoSttTimers.get(job.segKey) === timerId) {
+        state.autoSttTimers.delete(job.segKey);
+      }
+      if (state.pendingAutoSttJobs.get(job.segKey) !== job) return;
+      await _runAutoEditSttJob(job);
+    }, Math.max(0, Number(delayMs) || 0));
+
+    state.autoSttTimers.set(segKey, timerId);
+  }
+
+  function _scheduleAutoRawSttIfEmpty(seg, { delayMs = 450 } = {}) {
+    if (!seg || !state.currentBatch || _isRegroupPending()) return;
+    if (seg.stt_pending || _sttEditSignature(_rev(seg)) || !_isSegTranscriptEmpty(seg)) {
+      return;
+    }
+    const fallbackOrd = Number(seg.ordinal);
+    if (_isInlineEditDirtyForOrd(fallbackOrd)) return;
+    const batchName = state.currentBatch;
+    const segKey = _segSttKey(seg, batchName);
+    if (!segKey) return;
+    const expectedFilename = seg.filename || "";
+    const allowPathMigration = _isUniqueSegPath(seg);
+    const manualVersion = Number.isFinite(fallbackOrd)
+      ? state.manualTextVersions.get(fallbackOrd) || 0
+      : 0;
+    const manualEditSeq = state.manualEditSeqBySeg.get(segKey) || 0;
+    _cancelAutoEditStt(segKey);
+
+    const job = {
+      mode: "raw",
+      batchName,
+      segKey,
+      fallbackOrd,
+      expectedFilename,
+      allowPathMigration,
+      manualVersion,
+      manualEditSeq,
+    };
+    state.pendingAutoSttJobs.set(segKey, job);
+
+    const timerId = window.setTimeout(async () => {
+      if (state.autoSttTimers.get(job.segKey) === timerId) {
+        state.autoSttTimers.delete(job.segKey);
+      }
+      if (state.pendingAutoSttJobs.get(job.segKey) !== job) return;
+      await _runAutoEditSttJob(job);
     }, Math.max(0, Number(delayMs) || 0));
 
     state.autoSttTimers.set(segKey, timerId);
@@ -2315,11 +3895,13 @@ export function initReviewView(container, ctx) {
     if (_sttEditSignature(rev)) {
       return !String(rev?.revised_text ?? "").trim();
     }
-    const revised = rev && rev.revised_text != null ? String(rev.revised_text).trim() : "";
+    if (rev && rev.revised_text !== undefined && rev.revised_text !== null) {
+      return !String(rev.revised_text).trim();
+    }
     const text = seg.text != null ? String(seg.text).trim() : "";
     const whisperVal = seg.whisper_text ?? seg.row?.whisper_text;
     const whisper = whisperVal != null ? String(whisperVal).trim() : "";
-    return !revised && !text && !whisper;
+    return !text && !whisper;
   }
 
   function _isSegCurrentSttEligible(seg) {
@@ -2328,18 +3910,34 @@ export function initReviewView(container, ctx) {
 
   function _computeSttNeed() {
     const segs = state.detail?.segments || [];
-    let missingCount = 0;
+    const missingOrdinals = [];
+    const allEligibleOrdinals = [];
+    let viewSegCount = 0;
     for (const s of segs) {
       if (!_segMatchesActiveSpeaker(s)) continue;
+      viewSegCount += 1;
       const lbl = _rev(s)?.label || "";
       if (REJECT_LABELS.has(lbl)) continue;
       if (s.stt_pending) continue;
-      if (_isSegTranscriptEmpty(s)) missingCount++;
+      const ord = Number(s.ordinal);
+      if (!Number.isFinite(ord)) continue;
+      allEligibleOrdinals.push(ord);
+      if (_isSegTranscriptEmpty(s)) {
+        missingOrdinals.push(ord);
+      }
     }
     const curSeg = _seg();
     const curEmpty = Boolean(curSeg && _isSegCurrentSttEligible(curSeg));
     const curHasEditSig = Boolean(curSeg && _sttEditSignature(_rev(curSeg)));
-    return { missingCount, curEmpty, curHasEditSig, curSeg };
+    return {
+      missingCount: missingOrdinals.length,
+      missingOrdinals,
+      allEligibleOrdinals,
+      viewSegCount,
+      curEmpty,
+      curHasEditSig,
+      curSeg,
+    };
   }
 
   function _syncSttButton() {
@@ -2350,8 +3948,8 @@ export function initReviewView(container, ctx) {
       btn.disabled = true;
       return;
     }
-    const { missingCount, curEmpty, curHasEditSig } = _computeSttNeed();
-    if (missingCount === 0 && !curEmpty) {
+    const { missingCount, viewSegCount, curSeg } = _computeSttNeed();
+    if (viewSegCount === 0 && !curSeg) {
       btn.classList.add("is-hidden");
       btn.disabled = true;
       return;
@@ -2359,38 +3957,58 @@ export function initReviewView(container, ctx) {
     btn.classList.remove("is-hidden");
     const regroupPending = _isRegroupPending();
     btn.disabled = sttTriggerBusy || _isInteractionLocked() || regroupPending;
-    if (regroupPending) {
-      btn.textContent = missingCount > 1 ? `补跑 STT (${missingCount}句)` : curEmpty && (missingCount === 1 || missingCount === 0) ? "识别本句" : "补跑 STT (1句)";
-      btn.title = REGROUP_PENDING_HINT;
-    } else if (missingCount > 1) {
-      btn.textContent = `补跑 STT (${missingCount}句)`;
-      btn.title = "自动识别当前未填台词的保留片段；按住 Shift 仅识别当前句";
-    } else if (curEmpty && (missingCount === 1 || missingCount === 0)) {
-      btn.textContent = "识别本句";
-      btn.title = curHasEditSig ? "重新识别当前生效音频区间的台词" : "识别当前片段台词";
-    } else {
-      btn.textContent = "补跑 STT (1句)";
-      btn.title = "自动识别当前未填台词的保留片段";
-    }
+    btn.textContent = "识别字幕";
+    btn.title = regroupPending
+      ? REGROUP_PENDING_HINT
+      : "单击：识别当前句（无论有无字幕）｜Alt+单击：遍历当前视图全部句，仅识别无字幕句｜Alt+Shift+单击：强制重新识别当前视图全部非拒收句";
   }
 
-  async function triggerBatchStt(scope = "missing_target", ordinal = null) {
+  async function triggerBatchStt(scope = "missing_target", ordinal = null, explicitOrdinals = null, options = {}) {
     if (!state.currentBatch || sttTriggerBusy || _isInteractionLocked()) return;
     if (_isRegroupPending()) {
       toast.warn(REGROUP_PENDING_HINT);
       return;
     }
+    const { force = false } = options && typeof options === "object" ? options : {};
+    const isForce = force === true;
     const batchName = state.currentBatch;
-    const activeSpeaker = String(state.activeSpeaker || "").trim();
-    const targetOrd = scope === "current" && ordinal != null ? Number(ordinal) : null;
-    const body = { scope };
-    if (scope === "missing_target" && activeSpeaker && activeSpeaker !== REMAINING_SPEAKER_KEY) {
-      body.speaker = activeSpeaker;
+    const isRemainingView = _isRemainingSpeakerActive();
+    const activeSpeakerName = _activeSpeakerName().trim();
+    const effectiveScope =
+      (scope === "missing_target" || scope === "missing_unassigned") && isRemainingView
+        ? "missing_unassigned"
+        : scope;
+    const targetOrd = effectiveScope === "current" && ordinal != null ? Number(ordinal) : null;
+    const body = { scope: effectiveScope };
+    if (isForce) {
+      body.force = true;
+    }
+    const normalizeOrdinals = (list) =>
+      list.map(Number).filter((n) => Number.isInteger(n) && n >= 1);
+    if (effectiveScope === "missing_unassigned") {
+      const targetOrds = Array.isArray(explicitOrdinals)
+        ? normalizeOrdinals(explicitOrdinals)
+        : isForce
+        ? _computeSttNeed().allEligibleOrdinals
+        : _computeSttNeed().missingOrdinals;
+      body.speaker_label_filter = REMAINING_SPEAKER_KEY;
+      body.ordinals = targetOrds;
+    } else if (effectiveScope === "missing_target") {
+      if (activeSpeakerName) {
+        body.speaker = activeSpeakerName;
+      }
+      if (Array.isArray(explicitOrdinals)) {
+        body.ordinals = normalizeOrdinals(explicitOrdinals);
+      }
+    } else if (effectiveScope === "all_missing" && Array.isArray(explicitOrdinals)) {
+      body.ordinals = normalizeOrdinals(explicitOrdinals);
     }
     const initialTargetSeg =
       targetOrd != null ? (state.detail?.segments || []).find((s) => Number(s.ordinal) === targetOrd) : null;
-    let targetKey = initialTargetSeg ? _segSttKey(initialTargetSeg) : "";
+    let targetKey = initialTargetSeg ? _segSttKey(initialTargetSeg, batchName) : "";
     const targetFilename = initialTargetSeg?.filename || "";
+    const targetAllowPathMigration = initialTargetSeg ? _isUniqueSegPath(initialTargetSeg) : true;
+    let activeOrd = targetOrd;
     if (targetOrd != null) {
       body.ordinal = targetOrd;
       _cancelAutoEditStt(targetKey || targetOrd);
@@ -2400,30 +4018,74 @@ export function initReviewView(container, ctx) {
     if (btn) btn.disabled = true;
     let manualEditToken = 0;
     let manualEditSig = "";
+    let currentReqToken = 0;
+    let startTerminalSeq = 0;
     const clearManualPending = () => {
       if (targetKey && manualEditToken && state.autoSttPending.get(targetKey)?.token === manualEditToken) {
         state.autoSttPending.delete(targetKey);
         state.autoSttRequestDraftSeq.delete(targetKey);
+      }
+      if (targetKey && currentReqToken && state.sttStartPending.get(targetKey) === currentReqToken) {
+        state.sttStartPending.delete(targetKey);
+      }
+      for (const ordCandidate of [targetOrd, activeOrd]) {
+        const ordTrackKey = _sttOrdKey(ordCandidate, batchName);
+        if (ordTrackKey && currentReqToken && state.sttStartPending.get(ordTrackKey) === currentReqToken) {
+          state.sttStartPending.delete(ordTrackKey);
+        }
       }
     };
     try {
       const saved = await flushPendingSave();
       if (!saved) return;
       const requestDraftSeq = state.transcriptDraftSeq;
+      const batchStartTerminalSeq = sttTerminalEventSeq;
       if (targetOrd != null && state.currentBatch === batchName && state.detail) {
-        const targetSeg =
-          _locateLiveSegByKey(targetKey, targetOrd, targetFilename) ||
-          (state.detail.segments || []).find((s) => Number(s.ordinal) === targetOrd);
-        if (targetSeg) {
-          targetKey = _segSttKey(targetSeg);
-          body.ordinal = Number(targetSeg.ordinal);
-          const editSig = _sttEditSignature(_rev(targetSeg));
-          if (targetKey) {
-            state.autoSttRequestDraftSeq.set(targetKey, requestDraftSeq);
-            if (editSig) {
-              manualEditToken = ++autoSttSeq;
-              manualEditSig = editSig;
-              state.autoSttPending.set(targetKey, { sig: editSig, token: manualEditToken });
+        const targetSeg = targetKey
+          ? _locateLiveSegByKey(targetKey, targetOrd, targetFilename, {
+              allowPathMigration: targetAllowPathMigration,
+            })
+          : (state.detail.segments || []).find((s) => Number(s.ordinal) === targetOrd) || null;
+        if (!targetSeg) {
+          clearManualPending();
+          return;
+        }
+        targetKey = _segSttKey(targetSeg, batchName);
+        activeOrd = Number(targetSeg.ordinal);
+        body.ordinal = activeOrd;
+        const editSig = _sttEditSignature(_rev(targetSeg));
+        const activeOrdTrackKey = _sttOrdKey(activeOrd, batchName);
+        currentReqToken = ++autoSttSeq;
+        startTerminalSeq = Math.max(
+          targetKey ? state.sttTerminalSeqBySeg.get(targetKey) || 0 : 0,
+          activeOrdTrackKey ? state.sttTerminalSeqBySeg.get(activeOrdTrackKey) || 0 : 0
+        );
+        if (targetKey) {
+          state.sttStartPending.set(targetKey, currentReqToken);
+          state.autoSttRequestDraftSeq.set(targetKey, requestDraftSeq);
+          if (editSig) {
+            manualEditToken = currentReqToken;
+            manualEditSig = editSig;
+            state.autoSttPending.set(targetKey, { sig: editSig, token: manualEditToken, manual: true });
+          }
+        }
+        if (activeOrdTrackKey) {
+          state.sttStartPending.set(activeOrdTrackKey, currentReqToken);
+        }
+      } else if (effectiveScope !== "current" && state.currentBatch === batchName && state.detail) {
+        const candidateSet = Array.isArray(body.ordinals) ? new Set(body.ordinals.map(Number)) : null;
+        for (const s of state.detail.segments || []) {
+          if (candidateSet && !candidateSet.has(Number(s.ordinal))) continue;
+          if (!candidateSet && effectiveScope !== "all_missing" && !_segMatchesActiveSpeaker(s)) continue;
+          if (!isForce && !_isSegTranscriptEmpty(s)) continue;
+          const editSig = _sttEditSignature(_rev(s));
+          const sKey = _segSttKey(s, batchName);
+          if (editSig && sKey) {
+            if (isForce) {
+              _cancelAutoEditStt(sKey);
+              state.autoSttRequestDraftSeq.set(sKey, requestDraftSeq);
+            } else if (!state.autoSttRequestDraftSeq.has(sKey)) {
+              state.autoSttRequestDraftSeq.set(sKey, requestDraftSeq);
             }
           }
         }
@@ -2432,7 +4094,7 @@ export function initReviewView(container, ctx) {
       if (res && res.needs_install) {
         clearManualPending();
         openInstallModal?.(res, {
-          onInstalled: () => triggerBatchStt(scope, ordinal),
+          onInstalled: () => triggerBatchStt(effectiveScope, ordinal, explicitOrdinals, { force: isForce }),
         });
         return;
       }
@@ -2446,8 +4108,20 @@ export function initReviewView(container, ctx) {
           for (const s of state.detail.segments) {
             const sOrd = Number(s.ordinal);
             if (!ordSet.has(sOrd)) continue;
-            const sKey = _segSttKey(s);
-            if (scope === "current") {
+            const sKey = _segSttKey(s, batchName);
+            const sOrdTrackKey = _sttOrdKey(sOrd, batchName);
+            const curTermSeq = Math.max(
+              sKey ? state.sttTerminalSeqBySeg.get(sKey) || 0 : 0,
+              sOrdTrackKey ? state.sttTerminalSeqBySeg.get(sOrdTrackKey) || 0 : 0
+            );
+            if (effectiveScope === "current") {
+              const tokenSettled =
+                currentReqToken > 0 &&
+                ((targetKey && state.sttStartPending.get(targetKey) !== currentReqToken) ||
+                  (sOrdTrackKey && state.sttStartPending.get(sOrdTrackKey) !== currentReqToken));
+              if (curTermSeq > startTerminalSeq || tokenSettled) {
+                continue;
+              }
               if (manualEditToken) {
                 const pending = sKey ? state.autoSttPending.get(sKey) : null;
                 if (
@@ -2461,22 +4135,38 @@ export function initReviewView(container, ctx) {
               } else {
                 s.stt_pending = true;
               }
-            } else if (_isSegTranscriptEmpty(s)) {
-              const editSig = _sttEditSignature(_rev(s));
-              if (editSig && sKey) {
-                const existingPending = state.autoSttPending.get(sKey);
-                if (
-                  !state.autoSttTimers.has(sKey) &&
-                  (!existingPending || _sttEditSigMatches(existingPending.sig, editSig))
-                ) {
-                  state.autoSttRequestDraftSeq.set(sKey, requestDraftSeq);
-                  state.autoSttPending.set(sKey, { sig: editSig, token: existingPending?.token || ++autoSttSeq });
+            } else {
+              if (curTermSeq > batchStartTerminalSeq) {
+                continue;
+              }
+              if (isForce || _isSegTranscriptEmpty(s)) {
+                const editSig = _sttEditSignature(_rev(s));
+                if (editSig && sKey) {
+                  const existingPending = state.autoSttPending.get(sKey);
+                  if (
+                    !state.autoSttTimers.has(sKey) &&
+                    (!existingPending || _sttEditSigMatches(existingPending.sig, editSig))
+                  ) {
+                    state.autoSttRequestDraftSeq.set(sKey, requestDraftSeq);
+                    state.autoSttPending.set(sKey, {
+                      sig: editSig,
+                      token: existingPending?.token || ++autoSttSeq,
+                      manual: isForce ? true : existingPending ? Boolean(existingPending.manual) : true,
+                    });
+                    s.stt_pending = true;
+                  }
+                } else {
                   s.stt_pending = true;
                 }
-              } else {
-                s.stt_pending = true;
               }
             }
+          }
+          if (targetKey && currentReqToken && state.sttStartPending.get(targetKey) === currentReqToken) {
+            state.sttStartPending.delete(targetKey);
+          }
+          const bodyOrdTrackKey = _sttOrdKey(body.ordinal, batchName);
+          if (bodyOrdTrackKey && currentReqToken && state.sttStartPending.get(bodyOrdTrackKey) === currentReqToken) {
+            state.sttStartPending.delete(bodyOrdTrackKey);
           }
           _renderVirtualRows();
           const curSeg = _seg();
@@ -2485,10 +4175,20 @@ export function initReviewView(container, ctx) {
           }
         }
         if (queued > 0) {
-          toast.info(`已提交 ${queued} 句后台台词识别`, 2400);
+          const msg = isForce
+            ? `已提交 ${queued} 句后台强制重识`
+            : effectiveScope === "current"
+            ? "已提交当前句后台台词识别"
+            : `已提交 ${queued} 句后台台词识别`;
+          toast.info(msg, 2400);
         } else {
           clearManualPending();
-          toast.info("没有需要补跑识别的片段", 2200);
+          const emptyMsg = isForce
+            ? "当前视图没有可强制识别的片段"
+            : effectiveScope === "current"
+            ? "当前句无需或暂无法识别"
+            : "没有需要补跑识别的片段";
+          toast.info(emptyMsg, 2200);
         }
       } else {
         clearManualPending();
@@ -2533,6 +4233,7 @@ export function initReviewView(container, ctx) {
     const isBatchSwitch = Boolean(state.currentBatch && batchName !== state.currentBatch);
     if (ownedLock) {
       state.batchSwitching = true;
+      state.loadingBatch = batchName;
       _closeWaveCtxMenu();
       deck.cancelDrag?.();
       deck.pause();
@@ -2563,6 +4264,10 @@ export function initReviewView(container, ctx) {
         return false;
       }
       if (batchName !== state.currentBatch) {
+        _closeActiveReviewModal();
+        if (state.currentBatch) {
+          await _flushPendingAutoEditStt({ switchingBatch: true });
+        }
         _clearAllAutoEditSttTimers({ clearTracking: true });
       }
       deck.stop();
@@ -2595,6 +4300,9 @@ export function initReviewView(container, ctx) {
       return false;
     } finally {
       if (ownedLock) {
+        if (state.loadingBatch === batchName) {
+          state.loadingBatch = null;
+        }
         state.batchSwitching = false;
         _syncBatchSelectValue();
         _syncSegmentOpButtons();
@@ -2615,6 +4323,7 @@ export function initReviewView(container, ctx) {
       discardLocalDraft = false,
       _fromLoadDetail = false,
       requestSaveSeq = null,
+      prevSpeaker = state.activeSpeaker,
     } = {}
   ) {
     _closeWaveCtxMenu();
@@ -2623,8 +4332,11 @@ export function initReviewView(container, ctx) {
     }
     const batchChanged = state.currentBatch !== detail.name;
     if (batchChanged) {
+      _closeActiveReviewModal();
       _resetSeedSaveTracking();
       _clearAllAutoEditSttTimers({ clearTracking: true });
+      state.exportSpeakerManual = false;
+      state.exportLangManual = false;
     }
     const prevSegs = state.detail?.segments || [];
     const prevSelectedOrdinals = new Set();
@@ -2674,61 +4386,67 @@ export function initReviewView(container, ctx) {
     }
     state.detail = detail;
     state.reviews = detail.reviews ? JSON.parse(JSON.stringify(detail.reviews)) : {};
+    if (Object.prototype.hasOwnProperty.call(detail, "review_revision")) {
+      state.reviewRevision = _normalizeReviewRevision(detail.review_revision);
+    } else if (batchChanged) {
+      state.reviewRevision = null;
+    }
     state.seedOverrides =
       detail.seed_overrides && typeof detail.seed_overrides === "object"
         ? JSON.parse(JSON.stringify(detail.seed_overrides))
         : {};
     if (batchChanged || !preserveUndo) {
       state.undoStack = [];
-      const rawUndoDepth = Number(detail.undo_depth || 0);
-      const serverUndoDepth = Number.isFinite(rawUndoDepth)
-        ? Math.min(MAX_UNDO, Math.max(0, Math.floor(rawUndoDepth)))
-        : 0;
-      for (let i = 0; i < serverUndoDepth; i++) {
-        state.undoStack.push({
-          kind: "batch_edit",
-          label: "片段修改",
-          prevOrdinal: null,
-          prevSpeaker: undefined,
-          affectedPaths: [],
-        });
+      if (Array.isArray(detail.structure_undo_ids)) {
+        const ids = detail.structure_undo_ids
+          .filter((id) => id !== null && id !== undefined && String(id).trim() !== "")
+          .slice(-MAX_UNDO);
+        for (const opId of ids) {
+          state.undoStack.push({
+            kind: "batch_edit",
+            label: "片段修改",
+            opId: String(opId),
+            prevOrdinal: null,
+            prevSpeaker: undefined,
+            affectedPaths: [],
+          });
+        }
+      } else {
+        const rawUndoDepth = Number(detail.undo_depth || 0);
+        const serverUndoDepth = Number.isFinite(rawUndoDepth)
+          ? Math.min(MAX_UNDO, Math.max(0, Math.floor(rawUndoDepth)))
+          : 0;
+        for (let i = 0; i < serverUndoDepth; i++) {
+          state.undoStack.push({
+            kind: "batch_edit",
+            label: "片段修改",
+            opId: null,
+            prevOrdinal: null,
+            prevSpeaker: undefined,
+            affectedPaths: [],
+          });
+        }
       }
+    } else {
+      _syncStructureUndoStack(detail);
     }
 
     state.selectedSegIndices.clear();
     state.lastAnchorSegIdx = -1;
-    if (!batchChanged && preserveSelection && prevSelectedOrdinals.size > 0) {
-      const nextSegs = detail.segments || [];
-      const ordToIdx = new Map();
-      for (let i = 0; i < nextSegs.length; i++) {
-        if (nextSegs[i]?.ordinal != null) ordToIdx.set(Number(nextSegs[i].ordinal), i);
-      }
-      for (const ord of prevSelectedOrdinals) {
-        const mapped = ordToIdx.get(ord);
-        if (mapped !== undefined) state.selectedSegIndices.add(mapped);
-      }
-      if (prevAnchorOrdinal !== null && ordToIdx.has(prevAnchorOrdinal)) {
-        state.lastAnchorSegIdx = ordToIdx.get(prevAnchorOrdinal);
-      }
-    }
 
     state.hoveredNeighborSegIdx = -1;
     state.transcriptDirtyOrd = null;
     if (batchChanged || discardLocalDraft) {
+      _clearInlineEditState();
       state.transcriptDraftOrd = null;
       state.transcriptSavedSeq = state.transcriptDraftSeq;
       state.reviewSavedSeq = state.reviewDirtySeq;
+      _clearAllDirtyReviewOrds();
       state.recentSavedTranscripts.clear();
       state.manualTextVersions.clear();
     }
-    if (!batchChanged && (state.autoSttPending.size > 0 || state.autoSttRequestDraftSeq.size > 0)) {
-      const liveKeys = new Set((detail.segments || []).map(_segSttKey).filter(Boolean));
-      for (const key of [...state.autoSttPending.keys()]) {
-        if (!liveKeys.has(key)) state.autoSttPending.delete(key);
-      }
-      for (const key of [...state.autoSttRequestDraftSeq.keys()]) {
-        if (!liveKeys.has(key)) state.autoSttRequestDraftSeq.delete(key);
-      }
+    if (!batchChanged) {
+      _reconcileSttTrackingOnDetail(prevSegs, detail.segments || [], detail.name);
     }
     const recentSavedAppliedKeys = new Set();
     let mergedPendingDraftKey = "";
@@ -2802,7 +4520,7 @@ export function initReviewView(container, ctx) {
           state.reviews[pendingDraft.key] = mergedRev;
           state.transcriptDirtyOrd = pendingDraft.ordinal;
           state.transcriptDraftOrd = pendingDraft.ordinal;
-          const draftDirtySeq = _markReviewDirty();
+          const draftDirtySeq = _markReviewDirty(pendingDraft.ordinal);
           _markManualTextDirty(pendingDraft.ordinal, draftDirtySeq);
           scheduleSaveReviews(350);
         } else if (pendingDraft.hasUnsavedTranscript) {
@@ -2835,12 +4553,10 @@ export function initReviewView(container, ctx) {
     if (detail.regroup_pending === true && state.markMode) {
       _setToolMode(null);
     }
-    if (batchChanged) {
-      state.recentSttByFile.clear();
-    } else if (state.recentSttByFile.size > 0) {
+    if (state.recentSttByFile.size > 0) {
       const now = Date.now();
       for (const [k, rec] of [...state.recentSttByFile.entries()]) {
-        if (now - rec.ts > 15000 || rec.ev?.batch !== detail.name) {
+        if (now - rec.ts > 15000 || (rec.batch || rec.ev?.batch) !== detail.name) {
           state.recentSttByFile.delete(k);
           continue;
         }
@@ -2862,36 +4578,54 @@ export function initReviewView(container, ctx) {
           if (recTarget === "revised_text" || recTarget === "partial_text") {
             const ordStr = String(s.ordinal);
             const localSig = _sttEditSignature(_rev(s));
-            const sigMatches = _sttEditSigMatches(localSig, rec.ev.edit_sig);
+            const recEventSig =
+              rec.ev.edit_sig !== undefined && rec.ev.edit_sig !== null ? rec.ev.edit_sig : rec.ev.audio_sig;
+            const sigMatches = _sttEditSigMatches(localSig, recEventSig);
             const pendingInfo = sKey ? state.autoSttPending.get(sKey) : undefined;
             const hasNewerPending = Boolean(
               pendingInfo &&
                 pendingInfo.sig &&
-                rec.ev.edit_sig != null &&
-                rec.ev.edit_sig !== "" &&
-                !_sttEditSigMatches(pendingInfo.sig, rec.ev.edit_sig)
+                recEventSig != null &&
+                recEventSig !== "" &&
+                !_sttEditSigMatches(pendingInfo.sig, recEventSig)
             );
             if (rec.ev.status === "running" && sigMatches) {
               s.stt_pending = true;
             } else if (rec.ev.status === "done" && !hasNewerPending) {
-              if (sKey && pendingInfo && (!rec.ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, rec.ev.edit_sig))) {
+              if (sKey && pendingInfo && (!recEventSig || _sttEditSigMatches(pendingInfo.sig, recEventSig))) {
                 state.autoSttPending.delete(sKey);
                 state.autoSttRequestDraftSeq.delete(sKey);
               }
               if (sigMatches) {
-                if (!blockedByLocalManual) {
+                const srvRev = state.reviews[ordStr];
+                const isManualCached = Boolean(rec.manualTrigger) || rec.ev.auto === false;
+                const hasSavedManualOnTarget =
+                  !isManualCached &&
+                  (recTarget === "partial_text"
+                    ? Boolean(String(srvRev?.partial_text ?? "").trim()) && !srvRev?.partial_stt_auto
+                    : Boolean(String(srvRev?.revised_text ?? "").trim()) && !srvRev?.boundary_stt_auto);
+                if (!blockedByLocalManual && !hasSavedManualOnTarget) {
                   const nextText = String(rec.ev.text || "");
-                  const srvRev = state.reviews[ordStr];
+                  const nextLang = rec.ev.language ? String(rec.ev.language).trim() : "";
+                  const nextLangSig = rec.ev.language_sig || recEventSig || localSig;
+                  const nextSttEditSig = rec.ev.stt_edit_sig || recEventSig || localSig;
                   const samePartialTexts =
                     recTarget !== "partial_text" ||
                     (!Array.isArray(rec.ev.partial_texts)
                       ? !Array.isArray(srvRev?.partial_texts)
                       : JSON.stringify(srvRev?.partial_texts || null) === JSON.stringify(rec.ev.partial_texts));
+                  const sameLang =
+                    !nextLang ||
+                    (srvRev?.language === nextLang && _sttEditSigMatches(srvRev?.language_sig, nextLangSig));
+                  const sameSttSig =
+                    !nextSttEditSig || _sttEditSigMatches(srvRev?.stt_edit_sig, nextSttEditSig);
                   const alreadyApplied = Boolean(
                     srvRev &&
                       (recTarget === "revised_text"
                         ? srvRev.revised_text === nextText && Boolean(srvRev.boundary_stt_auto)
-                        : srvRev.partial_text === nextText && Boolean(srvRev.partial_stt_auto) && samePartialTexts)
+                        : srvRev.partial_text === nextText && Boolean(srvRev.partial_stt_auto) && samePartialTexts) &&
+                      sameLang &&
+                      sameSttSig
                   );
                   if (!alreadyApplied) {
                     const rev =
@@ -2911,7 +4645,23 @@ export function initReviewView(container, ctx) {
                         delete rev.partial_texts;
                       }
                     }
+                    if (nextSttEditSig) {
+                      rev.stt_edit_sig = nextSttEditSig;
+                    }
+                    if (nextLang) {
+                      rev.language = nextLang;
+                      if (nextLangSig) rev.language_sig = nextLangSig;
+                    }
                     state.reviews[ordStr] = rev;
+                    if (state.detail?.reviews && typeof state.detail.reviews === "object") {
+                      state.detail.reviews[ordStr] = JSON.parse(JSON.stringify(rev));
+                    }
+                  }
+                  if (Object.prototype.hasOwnProperty.call(rec.ev, "review_revision")) {
+                    const evRev = _normalizeReviewRevision(rec.ev.review_revision);
+                    if (evRev !== null && (state.reviewRevision === null || evRev > state.reviewRevision)) {
+                      state.reviewRevision = evRev;
+                    }
                   }
                 }
                 s.stt_pending = false;
@@ -2919,7 +4669,7 @@ export function initReviewView(container, ctx) {
                 s.stt_pending = false;
               }
             } else if ((rec.ev.status === "cancelled" || rec.ev.status === "error") && !hasNewerPending) {
-              if (sKey && pendingInfo && (!rec.ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, rec.ev.edit_sig))) {
+              if (sKey && pendingInfo && (!recEventSig || _sttEditSigMatches(pendingInfo.sig, recEventSig))) {
                 state.autoSttPending.delete(sKey);
                 state.autoSttRequestDraftSeq.delete(sKey);
               }
@@ -2930,23 +4680,61 @@ export function initReviewView(container, ctx) {
           } else if (rec.ev.status === "done") {
             s.stt_pending = false;
             if (!blockedByLocalManual) {
+              const ordStr = String(s.ordinal);
               const nextText = String(rec.ev.text || "");
               s.text = nextText;
               s.raw_text = nextText;
-              if (s.row && typeof s.row === "object") s.row.text = nextText;
+              s.whisper_text = nextText;
+              if (s.row && typeof s.row === "object") {
+                s.row.text = nextText;
+                s.row.whisper_text = nextText;
+              }
               if (rec.ev.language) {
                 s.language = rec.ev.language;
                 if (s.row && typeof s.row === "object") s.row.language = rec.ev.language;
               }
-              const rev = _rev(s);
-              if (
-                nextText &&
+              if (rec.ev.cleared_revised_override === true || rec.ev.cleared_auto_override === true) {
+                _clearUneditedRevisedOverride(ordStr, sOrd, s.filename, {
+                  clearAny: rec.ev.cleared_revised_override === true,
+                });
+              }
+              const rev = state.reviews[ordStr];
+              const hasNoEditSig = !_sttEditSignature(rev);
+              const hasEmptyRevisedOverride = Boolean(
                 rev &&
-                rev.revised_text !== undefined &&
-                rev.revised_text !== null &&
-                String(rev.revised_text).trim() === ""
-              ) {
-                delete rev.revised_text;
+                  rev.revised_text !== undefined &&
+                  rev.revised_text !== null &&
+                  String(rev.revised_text).trim() === ""
+              );
+              if (rec.ev.cleared_empty_override === true || (hasNoEditSig && hasEmptyRevisedOverride)) {
+                if (rev && hasEmptyRevisedOverride) {
+                  delete rev.revised_text;
+                  delete rev.boundary_stt_auto;
+                  if (!_hasDraftPayload(rev)) {
+                    delete state.reviews[ordStr];
+                  }
+                }
+                if (state.detail?.reviews && typeof state.detail.reviews === "object") {
+                  const detailRev = state.detail.reviews[ordStr];
+                  if (
+                    detailRev &&
+                    detailRev.revised_text !== undefined &&
+                    detailRev.revised_text !== null &&
+                    String(detailRev.revised_text).trim() === ""
+                  ) {
+                    delete detailRev.revised_text;
+                    delete detailRev.boundary_stt_auto;
+                    if (!_hasDraftPayload(detailRev)) {
+                      delete state.detail.reviews[ordStr];
+                    }
+                  }
+                }
+              }
+              if (Object.prototype.hasOwnProperty.call(rec.ev, "review_revision")) {
+                const evRev = _normalizeReviewRevision(rec.ev.review_revision);
+                if (evRev !== null && (state.reviewRevision === null || evRev > state.reviewRevision)) {
+                  state.reviewRevision = evRev;
+                }
               }
             }
           } else if (rec.ev.status === "error" || rec.ev.status === "cancelled") {
@@ -2958,14 +4746,19 @@ export function initReviewView(container, ctx) {
     }
     _syncUndoButton();
 
+    const prevSpeakerBeforeApply = prevSpeaker;
     const spkNames = new Set((detail.speakers || []).map((s) => s.speaker_label).filter(Boolean));
     const hasRemainingPool = spkNames.size > 0 && _remainingSegments(detail.segments).length > 0;
     if (
       !keepSpeaker ||
       (state.activeSpeaker &&
-        !(state.activeSpeaker === REMAINING_SPEAKER_KEY ? hasRemainingPool : spkNames.has(state.activeSpeaker)))
+        !(
+          state.speakerFilterMode === "unassigned"
+            ? hasRemainingPool
+            : spkNames.has(state.selectedSpeakerName)
+        ))
     ) {
-      state.activeSpeaker = "";
+      _setSpeakerFilter("all", "");
     }
     if (state.seedMode && spkNames.size > 0 && _isNonSeedableSpeaker(state.activeSpeaker)) {
       state.seedMode = false;
@@ -2975,11 +4768,13 @@ export function initReviewView(container, ctx) {
       const targetSeg = (detail.segments || []).find((s) => Number(s.ordinal) === Number(keepOrdinal));
       if (targetSeg) {
         if (state.activeSpeaker && !_segMatchesActiveSpeaker(targetSeg)) {
-          state.activeSpeaker = spkNames.has(targetSeg.speaker_label)
-            ? targetSeg.speaker_label
-            : hasRemainingPool && _isRemainingSegment(targetSeg)
-            ? REMAINING_SPEAKER_KEY
-            : "";
+          if (spkNames.has(targetSeg.speaker_label)) {
+            _setSpeakerFilter("speaker", targetSeg.speaker_label);
+          } else if (hasRemainingPool && _isRemainingSegment(targetSeg)) {
+            _setSpeakerFilter("unassigned", "");
+          } else {
+            _setSpeakerFilter("all", "");
+          }
         }
         if (state.seedMode && (_isNonSeedableSpeaker(state.activeSpeaker) || !targetSeg.is_seed)) {
           state.seedMode = false;
@@ -3000,9 +4795,10 @@ export function initReviewView(container, ctx) {
       }
     }
 
-    // Auto-select language hint from batch (supports all 100 Whisper languages)
+    // Auto-select language hint from batch ONLY when switching to a new batch (or unset),
+    // preserving user's manual export language selection on same-batch refresh/reconnect.
     const expLangSel = container.querySelector("#exp-lang");
-    if (expLangSel) {
+    if (expLangSel && (batchChanged || (!state.exportLangManual && !String(expLangSel.value || "").trim()))) {
       const sovitsLangMap = { ja: "JA", zh: "ZH", en: "EN", ko: "KO", yue: "YUE" };
       const uniqueLangs = [
         ...new Set(
@@ -3025,13 +4821,44 @@ export function initReviewView(container, ctx) {
         expLangSel.value = "auto";
         expLangSel.title = `检测到多语种（${uniqueLangs.map((c) => c.toUpperCase()).join(" / ")}），导出自动设为 auto`;
       } else {
+        expLangSel.value = "auto";
         expLangSel.title = "导出语种标记（选 auto 时保留各句检测语种）";
       }
     }
 
-    _syncExportSpeakerState();
+    const speakerUnchanged = prevSpeakerBeforeApply === state.activeSpeaker;
+    _syncExportSpeakerState({
+      preserveManual: !batchChanged && (speakerUnchanged || state.exportSpeakerManual),
+      resetForNewBatch: batchChanged,
+    });
     _syncExportVideoState({ resetChecked: batchChanged });
-    if (state.seedMode) _syncSeedExportName();
+    if (batchChanged || !speakerUnchanged) {
+      if (state.seedMode) {
+        _syncSeedExportName();
+      } else {
+        const seedNameEl = container.querySelector("#seed-exp-name");
+        if (seedNameEl) seedNameEl.value = "";
+      }
+    }
+    if (!batchChanged && preserveSelection && speakerUnchanged && prevSelectedOrdinals.size > 0) {
+      const nextSegs = detail.segments || [];
+      const ordToIdx = new Map();
+      for (let i = 0; i < nextSegs.length; i++) {
+        if (nextSegs[i]?.ordinal != null) ordToIdx.set(Number(nextSegs[i].ordinal), i);
+      }
+      for (const ord of prevSelectedOrdinals) {
+        const mapped = ordToIdx.get(ord);
+        if (mapped !== undefined && (!state.activeSpeaker || _segMatchesActiveSpeaker(nextSegs[mapped]))) {
+          state.selectedSegIndices.add(mapped);
+        }
+      }
+      if (state.selectedSegIndices.size > 0 && prevAnchorOrdinal !== null && ordToIdx.has(prevAnchorOrdinal)) {
+        const mappedAnchor = ordToIdx.get(prevAnchorOrdinal);
+        if (!state.activeSpeaker || _segMatchesActiveSpeaker(nextSegs[mappedAnchor])) {
+          state.lastAnchorSegIdx = mappedAnchor;
+        }
+      }
+    }
     _renderSpeakerStrip();
     _renderFilterChips();
     _renderDecisionGrid();
@@ -3041,9 +4868,13 @@ export function initReviewView(container, ctx) {
 
     let nextIdx = -1;
     if (keepOrdinal !== null && keepOrdinal !== undefined) {
-      nextIdx = detail.segments.findIndex((s) => Number(s.ordinal) === Number(keepOrdinal));
+      nextIdx = (detail.segments || []).findIndex((s) => Number(s.ordinal) === Number(keepOrdinal));
     }
-    if (nextIdx >= 0 && state.activeSpeaker === REMAINING_SPEAKER_KEY && !state.filteredIndices.includes(nextIdx)) {
+    if (
+      nextIdx >= 0 &&
+      ((_isRemainingSpeakerActive() && !state.filteredIndices.includes(nextIdx)) ||
+        (state.activeSpeaker && !_segMatchesActiveSpeaker(detail.segments[nextIdx])))
+    ) {
       nextIdx = -1;
     }
     if (nextIdx < 0 && state.filteredIndices.length > 0) {
@@ -3060,18 +4891,30 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function _syncExportSpeakerState() {
+  function _syncExportSpeakerState({ preserveManual = false, resetForNewBatch = false } = {}) {
     const onlyWrap = container.querySelector("#exp-only-spk-wrap");
     const onlyChk = container.querySelector("#exp-only-spk");
     const spkInput = container.querySelector("#exp-speaker");
-    if (state.activeSpeaker && state.activeSpeaker !== REMAINING_SPEAKER_KEY) {
-      onlyWrap.classList.remove("is-hidden");
-      if (onlyChk) onlyChk.checked = true;
-      if (state.activeSpeaker !== "_minor_speakers") {
-        spkInput.value = state.activeSpeaker;
+    const defaultSpkName = String(state.detail?.default_speaker_name || "").trim();
+    const concreteName = state.speakerFilterMode === "speaker" ? state.selectedSpeakerName : "";
+    if (concreteName) {
+      onlyWrap?.classList.remove("is-hidden");
+      if (!preserveManual) {
+        if (onlyChk) onlyChk.checked = true;
+        if (spkInput) {
+          spkInput.value = concreteName !== "_minor_speakers" ? concreteName : defaultSpkName;
+        }
+        state.exportSpeakerManual = false;
       }
     } else {
-      onlyWrap.classList.add("is-hidden");
+      onlyWrap?.classList.add("is-hidden");
+      if (resetForNewBatch) {
+        if (onlyChk) onlyChk.checked = false;
+        if (spkInput) spkInput.value = defaultSpkName;
+      } else if (!preserveManual && !state.exportSpeakerManual) {
+        if (onlyChk) onlyChk.checked = false;
+        if (spkInput) spkInput.value = defaultSpkName;
+      }
     }
   }
 
@@ -3140,10 +4983,35 @@ export function initReviewView(container, ctx) {
     if (input) input.value = _defaultSeedSpeakerName();
   }
 
+  function _isSeedBlockedLabel(label) {
+    const lbl = String(label || "").trim();
+    return Boolean(lbl) && lbl !== "correct" && lbl !== "partial";
+  }
+
+  function _restoreAutoSeedIfNeeded(seg, ordStr) {
+    if (!seg || !seg._seedAutoBeforeWrong) return;
+    delete seg._seedAutoBeforeWrong;
+    if (Object.prototype.hasOwnProperty.call(seg, "seed_auto")) {
+      seg.seed_auto = true;
+    }
+    if (!Object.prototype.hasOwnProperty.call(state.seedOverrides, ordStr)) {
+      seg.is_seed = true;
+    }
+  }
+
+  function _isEffectiveSeed(seg) {
+    if (!seg || seg.is_seed !== true) return false;
+    const ordKey = String(seg.ordinal);
+    if (_isSeedBlockedLabel(_rev(seg)?.label) && state.seedOverrides[ordKey] !== true) {
+      return false;
+    }
+    return true;
+  }
+
   function _updateSeedStats() {
     const statEl = container.querySelector("#seed-exp-stat");
     if (!statEl) return;
-    const picked = _scopedSegments().filter((s) => Boolean(s.is_seed));
+    const picked = _scopedSegments().filter(_isEffectiveSeed);
     const totalSec = picked.reduce((sum, s) => sum + _getEffectiveSegmentDuration(s), 0);
     statEl.textContent = `已选 ${picked.length} 句 · ${totalSec.toFixed(1)}s`;
   }
@@ -3232,7 +5100,7 @@ export function initReviewView(container, ctx) {
     if (state.seedMode) {
       container.querySelectorAll("#rev-decision-grid [data-seed-action]").forEach((btn) => {
         const want = btn.dataset.seedAction === "keep";
-        btn.classList.toggle("is-selected", Boolean(seg && seg.is_seed) === want);
+        btn.classList.toggle("is-selected", Boolean(seg && _isEffectiveSeed(seg)) === want);
       });
       return;
     }
@@ -3327,15 +5195,16 @@ export function initReviewView(container, ctx) {
     grid.classList.toggle("is-all-speakers-grid", allSpkMode);
     if (state.seedMode) {
       const seg = _seg();
+      const segIsSeed = Boolean(seg && _isEffectiveSeed(seg));
       grid.innerHTML = `
-        <button class="decision-pad ${seg && seg.is_seed === true ? "is-selected" : ""}" data-seed-action="keep" type="button">
+        <button class="decision-pad ${segIsSeed ? "is-selected" : ""}" data-seed-action="keep" type="button">
           <div class="decision-pad-top">
             <span class="kbd">1</span>
             <span class="decision-pad-dot" aria-hidden="true"></span>
           </div>
           <div class="decision-pad-label">设为种子</div>
         </button>
-        <button class="decision-pad ${seg && seg.is_seed === false ? "is-selected" : ""}" data-seed-action="remove" type="button">
+        <button class="decision-pad ${seg && !segIsSeed ? "is-selected" : ""}" data-seed-action="remove" type="button">
           <div class="decision-pad-top">
             <span class="kbd">2</span>
             <span class="decision-pad-dot" aria-hidden="true"></span>
@@ -3453,7 +5322,7 @@ export function initReviewView(container, ctx) {
       _syncSpeakerActionButtons();
     } else {
       const allPill = `
-        <button class="speaker-capsule ${state.activeSpeaker === "" ? "is-active" : ""}" data-spk="" type="button">
+        <button class="speaker-capsule ${state.speakerFilterMode === "all" ? "is-active" : ""}" data-spk="" data-spk-mode="all" type="button">
           <span>全部人物</span>
           <span class="speaker-capsule-meta mono">(${totalClips})</span>
         </button>
@@ -3462,12 +5331,12 @@ export function initReviewView(container, ctx) {
       const spkPills = speakers
         .map((s) => {
           const label = s.speaker_label;
-          const active = state.activeSpeaker === label;
+          const active = state.speakerFilterMode === "speaker" && state.selectedSpeakerName === label;
           const isMinor = label === "_minor_speakers" || s.kind === "minor";
           const cnt = s.reviewable_count ?? s.accepted_count ?? 0;
           const dur = s.reviewable_duration ?? s.total_duration ?? 0;
           return `
-            <button class="speaker-capsule ${active ? "is-active" : ""} ${isMinor ? "is-minor" : ""}" data-spk="${escapeHtml(label)}" type="button" title="${escapeHtml(label)} · ${cnt} 句 · ${formatDuration(dur)}">
+            <button class="speaker-capsule ${active ? "is-active" : ""} ${isMinor ? "is-minor" : ""}" data-spk="${escapeHtml(label)}" data-spk-mode="speaker" type="button" title="${escapeHtml(label)} · ${cnt} 句 · ${formatDuration(dur)}">
               <span>${escapeHtml(label)}</span>
               <span class="speaker-capsule-meta mono">${cnt}句 · ${formatDuration(dur)}</span>
             </button>
@@ -3480,9 +5349,9 @@ export function initReviewView(container, ctx) {
         ? (() => {
             const remCnt = remainingSegs.length;
             const remDur = remainingSegs.reduce((sum, s) => sum + _getEffectiveSegmentDuration(s), 0);
-            const active = state.activeSpeaker === REMAINING_SPEAKER_KEY;
+            const active = state.speakerFilterMode === "unassigned";
             return `
-              <button class="speaker-capsule ${active ? "is-active" : ""} is-minor" data-spk="${REMAINING_SPEAKER_KEY}" type="button" title="剩余未归属 · ${remCnt} 句 · ${formatDuration(remDur)}">
+              <button class="speaker-capsule ${active ? "is-active" : ""} is-minor" data-spk="" data-spk-mode="unassigned" type="button" title="剩余未归属 · ${remCnt} 句 · ${formatDuration(remDur)}">
                 <span>剩余未归属</span>
                 <span class="speaker-capsule-meta mono">${remCnt}句 · ${formatDuration(remDur)}</span>
               </button>
@@ -3492,9 +5361,7 @@ export function initReviewView(container, ctx) {
 
       caps.innerHTML = allPill + spkPills + remainingPill;
       const hasValidSpeaker = speakers.some((s) => s.speaker_label !== "_minor_speakers" && s.kind !== "minor");
-      const hasActive = Boolean(state.activeSpeaker);
-      const isMinorActive = state.activeSpeaker === "_minor_speakers";
-      const isRemainingActive = state.activeSpeaker === REMAINING_SPEAKER_KEY;
+      const hasActive = state.speakerFilterMode !== "all";
 
       acts.classList.toggle("is-hidden", !hasActive && !hasValidSpeaker);
       renameBtn.classList.toggle("is-hidden", !hasActive);
@@ -3526,7 +5393,7 @@ export function initReviewView(container, ctx) {
 
   function _matchesFilter(seg, filterKey) {
     if (filterKey === "seeds") {
-      return Boolean(seg.is_seed);
+      return _isEffectiveSeed(seg);
     }
     const rev = _rev(seg);
     const lbl = rev?.label || "";
@@ -3580,7 +5447,7 @@ export function initReviewView(container, ctx) {
       if (!_segMatchesActiveSpeaker(seg)) continue;
 
       counts.all++;
-      if (seg.is_seed) counts.seeds++;
+      if (_isEffectiveSeed(seg)) counts.seeds++;
       if (_matchesFilter(seg, "unreviewed")) counts.unreviewed++;
       if (_matchesFilter(seg, "correct")) counts.correct++;
       if (_matchesFilter(seg, "rejected")) counts.rejected++;
@@ -3639,11 +5506,363 @@ export function initReviewView(container, ctx) {
     _syncTrustMainButton();
   }
 
+  function _getActiveInlineEditEl() {
+    return container.querySelector("#rev-vlist-spacer input.seg-inline-edit");
+  }
+
+  function _clearInlineEditState() {
+    state.inlineEditOrd = null;
+    state.inlineEditRawVal = "";
+    state.inlineEditInitialVal = "";
+    state.inlineEditDraftVal = "";
+    state.inlineEditIsPartial = false;
+    state.inlineEditHadOverride = false;
+  }
+
+  function _computeInlineEditSnapshot(seg, rev = _rev(seg)) {
+    const isPartial = rev?.label === "partial";
+    const hasOverride = isPartial
+      ? rev?.partial_text !== undefined && rev?.partial_text !== null
+      : rev?.revised_text !== undefined && rev?.revised_text !== null;
+    const rawVal = isPartial
+      ? String(rev?.partial_text || "")
+      : hasOverride
+      ? String(rev.revised_text)
+      : String(seg?.text || "");
+    const initialVal =
+      isPartial && /[\r\n]/.test(rawVal)
+        ? rawVal
+            .split(/\r\n|\r|\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .join(" ;; ")
+        : /[\r\n]/.test(rawVal)
+        ? rawVal.replace(/\r\n|\r|\n/g, " ")
+        : rawVal;
+    return { isPartial, hasOverride, rawVal, initialVal };
+  }
+
+  function _syncCleanInlineEditFromSeg(seg, rev = _rev(seg)) {
+    if (!seg || state.inlineEditOrd === null || Number(seg.ordinal) !== Number(state.inlineEditOrd)) {
+      return false;
+    }
+    const inlineEl = _getActiveInlineEditEl();
+    const liveDraftVal = inlineEl ? inlineEl.value : state.inlineEditDraftVal;
+    if (liveDraftVal !== state.inlineEditInitialVal) {
+      return false;
+    }
+    const snap = _computeInlineEditSnapshot(seg, rev);
+    state.inlineEditRawVal = snap.rawVal;
+    state.inlineEditInitialVal = snap.initialVal;
+    state.inlineEditDraftVal = snap.initialVal;
+    state.inlineEditIsPartial = snap.isPartial;
+    state.inlineEditHadOverride = snap.hasOverride;
+    if (inlineEl) {
+      const wasFocused = document.activeElement === inlineEl;
+      if (inlineEl.value !== snap.initialVal) {
+        inlineEl.value = snap.initialVal;
+        if (wasFocused) {
+          try {
+            const end = snap.initialVal.length;
+            inlineEl.setSelectionRange(end, end);
+          } catch {
+            // ignore selection errors on detached inputs
+          }
+        }
+      }
+      const nextPlaceholder = snap.isPartial
+        ? PARTIAL_TRANSCRIPT_PLACEHOLDER
+        : DEFAULT_TRANSCRIPT_PLACEHOLDER;
+      if (inlineEl.placeholder !== nextPlaceholder) {
+        inlineEl.placeholder = nextPlaceholder;
+      }
+    }
+    return true;
+  }
+
+  function _buildVirtualRowParts(seg, segIdx, { blind, allSpkView }) {
+    const rev = _rev(seg);
+    const dec = rev?.label ? DECISION_MAP[rev.label] : null;
+    const isActive = segIdx === state.currentSegIndex;
+    const isMultiSel = state.selectedSegIndices.has(segIdx);
+    const isNeighborHover = segIdx === state.hoveredNeighborSegIdx;
+    const isInlineEditing = state.inlineEditOrd !== null && Number(seg.ordinal) === state.inlineEditOrd;
+    const rawText = _displayText(seg);
+    const text = rawText || "(无文本)";
+    const qc = seg.row?.diagnostics?.acoustic_qc || {};
+    const grade = qc.quality_grade || "";
+    const gradeCls = grade === "Gold" ? "grade-gold" : grade === "Silver" ? "grade-silver" : grade === "Review" ? "grade-review" : "";
+    const scoreHtml = !blind && seg.score != null ? `<span class="seg-score mono">${Number(seg.score).toFixed(2)}</span>` : "";
+    const gradeHtml = !blind && grade ? `<span class="seg-grade ${gradeCls}">${escapeHtml(grade)}</span>` : "";
+    let spkHtml = "";
+    if (seg.speaker_label && !(allSpkView && rev?.label === "wrong")) {
+      if (allSpkView) {
+        const activeSpk = _attributedActiveSpeakerInAllView(seg, rev);
+        if (activeSpk) {
+          spkHtml = `<span class="seg-spk-tag is-confirmed truncate" title="已归属：${escapeHtml(activeSpk)}">✓ ${escapeHtml(seg.speaker_label)}</span>`;
+        } else if (_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
+          spkHtml = `<span class="seg-spk-tag is-minor truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
+        } else {
+          spkHtml = `<span class="seg-spk-tag truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
+        }
+      } else {
+        spkHtml = `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>`;
+      }
+    }
+    const multiCheckHtml = isMultiSel ? `<span class="seg-multi-check" aria-hidden="true"></span>` : "";
+    let textPreviewHtml = "";
+    if (isInlineEditing) {
+      const placeholder = state.inlineEditIsPartial
+        ? PARTIAL_TRANSCRIPT_PLACEHOLDER
+        : DEFAULT_TRANSCRIPT_PLACEHOLDER;
+      textPreviewHtml = `<input class="seg-inline-edit" type="text" data-inline-edit-ord="${seg.ordinal}" value="${escapeHtml(state.inlineEditDraftVal)}" placeholder="${escapeHtml(placeholder)}" aria-label="编辑台词 #${String(seg.ordinal).padStart(3, "0")}" />`;
+    } else if (seg.stt_pending) {
+      textPreviewHtml = `<span class="seg-stt-pending"><span class="stt-pulse-dot" aria-hidden="true"></span>STT 识别中…</span>`;
+    } else {
+      const isPartialSeg = rev?.label === "partial";
+      const previewTitle = rawText
+        ? `${rawText}（双击修改${isPartialSeg ? "保留段" : ""}台词）`
+        : `双击输入${isPartialSeg ? "保留段" : ""}台词`;
+      textPreviewHtml = `<span class="seg-text-preview truncate" title="${escapeHtml(previewTitle)}">${escapeHtml(text)}</span>`;
+    }
+    const rowClasses = [
+      "vlist-row",
+      isActive ? "is-active" : "",
+      isMultiSel ? "is-multi-selected" : "",
+      isNeighborHover ? "is-neighbor-hover" : "",
+      isInlineEditing ? "is-inline-editing" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    let badgeHtml = "";
+    if (state.seedMode) {
+      badgeHtml = _isEffectiveSeed(seg) ? `<span class="dec-badge dec-seed">种子</span>` : "";
+    } else if (allSpkView) {
+      if (rev?.label === "partial") {
+        badgeHtml = `<span class="dec-badge dec-partial">${DECISION_MAP.partial.short}</span>`;
+      } else if (rev?.label && ALL_SPEAKERS_DEFECT_LABELS.has(rev.label) && dec) {
+        badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
+      }
+    } else if (dec) {
+      badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
+    }
+
+    const coreDur = _getSegmentCoreDuration(seg);
+    const effDur = _getEffectiveSegmentDuration(seg);
+    const hasBounds = Math.abs(effDur - coreDur) > 0.005;
+    const durHtml = `<span class="seg-dur mono${hasBounds ? " is-adjusted" : ""}"${hasBounds ? ` title="已调边界: ${effDur.toFixed(2)}s（原始 ${coreDur.toFixed(2)}s）"` : ""}>${effDur.toFixed(2)}s</span>`;
+
+    const topInnerHtml = `
+      <span class="seg-ord mono">#${String(seg.ordinal).padStart(3, "0")}</span>
+      ${spkHtml}
+      ${gradeHtml}
+      ${scoreHtml}
+      ${durHtml}
+      ${multiCheckHtml}
+    `;
+
+    return { rowClasses, topInnerHtml, textPreviewHtml, badgeHtml, isInlineEditing };
+  }
+
+  function _buildVirtualRowHtml(seg, segIdx, pos, ctxFlags) {
+    const parts = _buildVirtualRowParts(seg, segIdx, ctxFlags);
+    return `
+      <div class="${parts.rowClasses}" data-seg-idx="${segIdx}" style="top:${pos * ROW_HEIGHT}px;">
+        <div class="vlist-row-top">${parts.topInnerHtml}</div>
+        <div class="vlist-row-bottom">
+          ${parts.textPreviewHtml}
+          ${parts.badgeHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  function _renderSingleVirtualRow(rowEl, segIdx) {
+    const seg = _seg(segIdx);
+    if (!rowEl || !seg) return false;
+    const parts = _buildVirtualRowParts(seg, segIdx, {
+      blind: Boolean(store.settings.blind_mode),
+      allSpkView: _isSpeakerAttributionView(),
+    });
+    rowEl.className = parts.rowClasses;
+    rowEl.dataset.segIdx = String(segIdx);
+    rowEl.innerHTML = `
+      <div class="vlist-row-top">${parts.topInnerHtml}</div>
+      <div class="vlist-row-bottom">
+        ${parts.textPreviewHtml}
+        ${parts.badgeHtml}
+      </div>
+    `;
+    return true;
+  }
+
+  function _restoreInlineEditRowDom(segIdx) {
+    const spacer = container.querySelector("#rev-vlist-spacer");
+    if (!spacer) return;
+    const existingInput = _getActiveInlineEditEl();
+    const row =
+      existingInput?.closest(".vlist-row") ||
+      (segIdx >= 0 ? spacer.querySelector(`.vlist-row[data-seg-idx="${segIdx}"]`) : null);
+    if (!row) return;
+    if (segIdx >= 0 && _renderSingleVirtualRow(row, segIdx)) {
+      return;
+    }
+    _renderVirtualRows();
+  }
+
+  function _startInlineEdit(segIdx) {
+    if (_isInteractionLocked()) return;
+    if (_isRegroupPending()) {
+      toast.warn(REGROUP_PENDING_HINT);
+      return;
+    }
+    const seg = _seg(segIdx);
+    if (!seg) return;
+    const targetOrd = Number(seg.ordinal);
+    if (!Number.isFinite(targetOrd)) return;
+
+    if (state.inlineEditOrd === targetOrd) {
+      const existing = _getActiveInlineEditEl();
+      if (existing) {
+        existing.focus({ preventScroll: true });
+        existing.select();
+        return;
+      }
+    } else if (state.inlineEditOrd !== null) {
+      _commitInlineEdit();
+    }
+
+    if (state.currentSegIndex !== segIdx) {
+      selectSegment(segIdx, false);
+    }
+
+    const liveSeg = _seg(segIdx);
+    if (!liveSeg) return;
+    const rev = _rev(liveSeg);
+    const { isPartial, hasOverride, rawVal, initialVal } = _computeInlineEditSnapshot(liveSeg, rev);
+
+    state.inlineEditOrd = Number(liveSeg.ordinal);
+    state.inlineEditRawVal = rawVal;
+    state.inlineEditInitialVal = initialVal;
+    state.inlineEditDraftVal = initialVal;
+    state.inlineEditIsPartial = isPartial;
+    state.inlineEditHadOverride = hasOverride;
+
+    const spacer = container.querySelector("#rev-vlist-spacer");
+    let row = spacer?.querySelector(`.vlist-row[data-seg-idx="${segIdx}"]`) || null;
+    if (row) {
+      _renderSingleVirtualRow(row, segIdx);
+    } else {
+      _scrollSegIntoView(segIdx);
+      _renderVirtualRows();
+    }
+
+    const input = _getActiveInlineEditEl();
+    if (input) {
+      input.value = initialVal;
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+  }
+
+  function _commitInlineEdit({ scheduleSave = true, rerender = true } = {}) {
+    if (inlineEditClosing || state.inlineEditOrd === null) return false;
+    inlineEditClosing = true;
+    try {
+      const ordNum = state.inlineEditOrd;
+      const input = _getActiveInlineEditEl();
+      const nextVal = String(input ? input.value : state.inlineEditDraftVal ?? "");
+      const committedVal = nextVal.trim() === "" ? "" : nextVal;
+      const initialVal = state.inlineEditInitialVal;
+      const segs = state.detail?.segments || [];
+      const segIdx = segs.findIndex((s) => Number(s.ordinal) === ordNum);
+      const seg = segIdx >= 0 ? segs[segIdx] : null;
+
+      _clearInlineEditState();
+
+      const changed = Boolean(seg) && !_isRegroupPending() && committedVal !== initialVal;
+
+      if (!changed) {
+        if (rerender) _restoreInlineEditRowDom(segIdx);
+        return false;
+      }
+
+      const ordStr = String(seg.ordinal);
+      const segKey = _segSttKey(seg);
+      _pushUndo([ordStr]);
+      _cancelAutoEditStt(segKey || seg);
+      _clearPendingEditSttState(seg);
+      state.transcriptDraftSeq += 1;
+      state.transcriptDraftOrd = seg.ordinal;
+      if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
+
+      let rev = state.reviews[ordStr];
+      if (!rev) {
+        rev = { ordinal: seg.ordinal, filename: seg.filename };
+        state.reviews[ordStr] = rev;
+      } else if (!rev.filename && seg.filename) {
+        rev.filename = seg.filename;
+      }
+      if (rev.label === "partial") {
+        rev.partial_text = committedVal;
+        delete rev.partial_texts;
+        delete rev.partial_stt_auto;
+      } else {
+        rev.revised_text = committedVal;
+        delete rev.boundary_stt_auto;
+      }
+
+      const textDirtySeq = _markReviewDirty(ordNum);
+      _markManualTextDirty(ordNum, textDirtySeq);
+
+      if (rerender) {
+        _restoreInlineEditRowDom(segIdx);
+      }
+      _syncSttButton();
+      if (!state.seedMode) {
+        _syncDecisionGridState(_seg());
+      }
+      const curSegNow = _seg();
+      if (curSegNow && Number(curSegNow.ordinal) !== ordNum) {
+        const curPath = curSegNow.path || curSegNow.file || curSegNow.audio_file || "";
+        if (curPath && deck.path === curPath) {
+          deck.setNeighbors(_computeDeckNeighbors(curSegNow));
+        }
+      }
+      if (scheduleSave) {
+        scheduleSaveReviews(150);
+      }
+      return true;
+    } finally {
+      inlineEditClosing = false;
+    }
+  }
+
+  function _cancelInlineEdit({ rerender = true } = {}) {
+    if (inlineEditClosing || state.inlineEditOrd === null) return;
+    inlineEditClosing = true;
+    try {
+      const ordNum = state.inlineEditOrd;
+      const segs = state.detail?.segments || [];
+      const segIdx = segs.findIndex((s) => Number(s.ordinal) === ordNum);
+      _clearInlineEditState();
+      if (rerender) {
+        _restoreInlineEditRowDom(segIdx);
+      }
+    } finally {
+      inlineEditClosing = false;
+    }
+  }
+
   function _renderVirtualRows() {
     const viewport = container.querySelector("#rev-vlist-viewport");
     const spacer = container.querySelector("#rev-vlist-spacer");
     const indices = state.filteredIndices;
     if (!indices.length) {
+      if (state.inlineEditOrd !== null) {
+        _commitInlineEdit({ rerender: false });
+      }
       spacer.innerHTML = `<div class="muted" style="padding:28px 14px;text-align:center;font-size:12px;">当前筛选条件下没有片段</div>`;
       return;
     }
@@ -3652,87 +5871,72 @@ export function initReviewView(container, ctx) {
     const viewH = viewport.clientHeight || 500;
     const startPos = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
     const endPos = Math.min(indices.length - 1, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
-    const blind = Boolean(store.settings.blind_mode);
-    const allSpkView = _isSpeakerAttributionView();
+    const ctxFlags = {
+      blind: Boolean(store.settings.blind_mode),
+      allSpkView: _isSpeakerAttributionView(),
+    };
     const segs = state.detail.segments;
+
+    if (state.inlineEditOrd !== null) {
+      let activePos = -1;
+      for (let pos = startPos; pos <= endPos; pos++) {
+        if (Number(segs[indices[pos]]?.ordinal) === state.inlineEditOrd) {
+          activePos = pos;
+          break;
+        }
+      }
+      const existingInput = _getActiveInlineEditEl();
+      const existingRow = existingInput?.closest(".vlist-row") || null;
+      if (activePos >= 0 && existingRow && Number(existingInput.dataset.inlineEditOrd) === state.inlineEditOrd) {
+        const activeSegIdx = indices[activePos];
+        const activeSeg = segs[activeSegIdx];
+        const parts = _buildVirtualRowParts(activeSeg, activeSegIdx, ctxFlags);
+        existingRow.className = parts.rowClasses;
+        existingRow.dataset.segIdx = String(activeSegIdx);
+        existingRow.style.top = `${activePos * ROW_HEIGHT}px`;
+        const topEl = existingRow.querySelector(".vlist-row-top");
+        if (topEl) topEl.innerHTML = parts.topInnerHtml;
+        const bottomEl = existingRow.querySelector(".vlist-row-bottom");
+        if (bottomEl) {
+          bottomEl.querySelectorAll(".dec-badge").forEach((el) => el.remove());
+          if (parts.badgeHtml) {
+            bottomEl.insertAdjacentHTML("beforeend", parts.badgeHtml);
+          }
+        }
+        for (const child of [...spacer.children]) {
+          if (child !== existingRow) child.remove();
+        }
+        let beforeHtml = "";
+        for (let pos = startPos; pos < activePos; pos++) {
+          const segIdx = indices[pos];
+          beforeHtml += _buildVirtualRowHtml(segs[segIdx], segIdx, pos, ctxFlags);
+        }
+        let afterHtml = "";
+        for (let pos = activePos + 1; pos <= endPos; pos++) {
+          const segIdx = indices[pos];
+          afterHtml += _buildVirtualRowHtml(segs[segIdx], segIdx, pos, ctxFlags);
+        }
+        if (beforeHtml) {
+          const tpl = document.createElement("template");
+          tpl.innerHTML = beforeHtml;
+          spacer.insertBefore(tpl.content, existingRow);
+        }
+        if (afterHtml) {
+          const tpl = document.createElement("template");
+          tpl.innerHTML = afterHtml;
+          spacer.appendChild(tpl.content);
+        }
+        return;
+      }
+      if (activePos < 0) {
+        _commitInlineEdit({ rerender: false });
+      }
+    }
 
     let html = "";
     for (let pos = startPos; pos <= endPos; pos++) {
       const segIdx = indices[pos];
-      const seg = segs[segIdx];
-      const rev = _rev(seg);
-      const dec = rev?.label ? DECISION_MAP[rev.label] : null;
-      const isActive = segIdx === state.currentSegIndex;
-      const isMultiSel = state.selectedSegIndices.has(segIdx);
-      const isNeighborHover = segIdx === state.hoveredNeighborSegIdx;
-      const text = _displayText(seg) || "(无文本)";
-      const qc = seg.row?.diagnostics?.acoustic_qc || {};
-      const grade = qc.quality_grade || "";
-      const gradeCls = grade === "Gold" ? "grade-gold" : grade === "Silver" ? "grade-silver" : grade === "Review" ? "grade-review" : "";
-      const scoreHtml = !blind && seg.score != null ? `<span class="seg-score mono">${Number(seg.score).toFixed(2)}</span>` : "";
-      const gradeHtml = !blind && grade ? `<span class="seg-grade ${gradeCls}">${escapeHtml(grade)}</span>` : "";
-      let spkHtml = "";
-      if (seg.speaker_label && !(allSpkView && rev?.label === "wrong")) {
-        if (allSpkView) {
-          const activeSpk = _attributedActiveSpeakerInAllView(seg, rev);
-          if (activeSpk) {
-            spkHtml = `<span class="seg-spk-tag is-confirmed truncate" title="已归属：${escapeHtml(activeSpk)}">✓ ${escapeHtml(seg.speaker_label)}</span>`;
-          } else if (_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
-            spkHtml = `<span class="seg-spk-tag is-minor truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
-          } else {
-            spkHtml = `<span class="seg-spk-tag truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
-          }
-        } else {
-          spkHtml = `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>`;
-        }
-      }
-      const multiCheckHtml = isMultiSel ? `<span class="seg-multi-check" aria-hidden="true"></span>` : "";
-      const textPreviewHtml = seg.stt_pending
-        ? `<span class="seg-stt-pending"><span class="stt-pulse-dot" aria-hidden="true"></span>STT 识别中…</span>`
-        : `<span class="seg-text-preview truncate">${escapeHtml(text)}</span>`;
-      const rowClasses = [
-        "vlist-row",
-        isActive ? "is-active" : "",
-        isMultiSel ? "is-multi-selected" : "",
-        isNeighborHover ? "is-neighbor-hover" : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
-
-      let badgeHtml = "";
-      if (state.seedMode) {
-        badgeHtml = seg.is_seed ? `<span class="dec-badge dec-seed">种子</span>` : "";
-      } else if (allSpkView) {
-        if (rev?.label === "partial") {
-          badgeHtml = `<span class="dec-badge dec-partial">${DECISION_MAP.partial.short}</span>`;
-        } else if (rev?.label && ALL_SPEAKERS_DEFECT_LABELS.has(rev.label) && dec) {
-          badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
-        }
-      } else if (dec) {
-        badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
-      }
-
-      const coreDur = _getSegmentCoreDuration(seg);
-      const effDur = _getEffectiveSegmentDuration(seg);
-      const hasBounds = Math.abs(effDur - coreDur) > 0.005;
-      const durHtml = `<span class="seg-dur mono${hasBounds ? " is-adjusted" : ""}"${hasBounds ? ` title="已调边界: ${effDur.toFixed(2)}s（原始 ${coreDur.toFixed(2)}s）"` : ""}>${effDur.toFixed(2)}s</span>`;
-
-      html += `
-        <div class="${rowClasses}" data-seg-idx="${segIdx}" style="top:${pos * ROW_HEIGHT}px;">
-          <div class="vlist-row-top">
-            <span class="seg-ord mono">#${String(seg.ordinal).padStart(3, "0")}</span>
-            ${spkHtml}
-            ${gradeHtml}
-            ${scoreHtml}
-            ${durHtml}
-            ${multiCheckHtml}
-          </div>
-          <div class="vlist-row-bottom">
-            ${textPreviewHtml}
-            ${badgeHtml}
-          </div>
-        </div>
-      `;
+      html += _buildVirtualRowHtml(segs[segIdx], segIdx, pos, ctxFlags);
     }
     spacer.innerHTML = html;
   }
@@ -3940,6 +6144,8 @@ export function initReviewView(container, ctx) {
     const coreStart = Math.max(0, Number(ctxInfo.core_start) || 0);
     const coreEnd = Math.max(coreStart, Number(ctxInfo.core_end) || coreStart + Number(seg.duration || 0));
     const stemDur = Math.max(coreEnd, Number(ctxInfo.stem_duration) || coreEnd);
+    const baseDur =
+      coreEnd > coreStart ? coreEnd - coreStart : Number(deck.duration) || Number(seg.duration) || 0;
     const newEffPadLeft = Math.min(targetPad, coreStart);
     const newEffPadRight = Math.min(targetPad, Math.max(0, stemDur - coreEnd));
 
@@ -3956,10 +6162,17 @@ export function initReviewView(container, ctx) {
       return;
     }
 
+    const clampedEffEnd = baseDur + nextR;
+    const clampedEffDur = clampedEffEnd - nextL;
+    if (wasClamped && rev && !(nextL < clampedEffEnd && clampedEffDur >= 0.20 - 1e-6)) {
+      if (inputEl) inputEl.value = _formatPadValue(state.activeContextPad);
+      _renderContextControls(seg);
+      toast.warn("缩小窗口后边界收敛将使有效时长不足 0.20 秒或发生倒置，请先调整边界或放宽窗口");
+      return;
+    }
+
     if (wasClamped && rev && rev.label === "partial") {
-      const baseDur =
-        coreEnd > coreStart ? coreEnd - coreStart : Number(deck.duration) || Number(seg.duration) || 0;
-      if (!hasValidKeepSegment(baseDur, _getIntervals(rev), nextL, baseDur + nextR)) {
+      if (!hasValidKeepSegment(baseDur, _getIntervals(rev), nextL, clampedEffEnd)) {
         if (inputEl) inputEl.value = _formatPadValue(state.activeContextPad);
         _renderContextControls(seg);
         toast.warn("缩小窗口后边界收敛将使部分混入有效保留段不足 0.35 秒，请先清除混入或放宽窗口");
@@ -3974,32 +6187,45 @@ export function initReviewView(container, ctx) {
 
     if (wasClamped && rev) {
       _pushUndo([ordStr]);
+      const prevSig = _sttEditSignature(rev);
       lDel = nextL;
       rDel = nextR;
       if (lDel === 0 && rDel === 0) {
         _cancelAutoEditStt(seg);
         delete rev.boundary_adjust;
-        if (rev.boundary_stt_auto) {
-          delete rev.revised_text;
-          delete rev.boundary_stt_auto;
-        }
-        if (!_hasDraftPayload(rev)) {
-          delete state.reviews[ordStr];
-        }
-        if (state.reviews[ordStr]?.label !== "partial") {
-          _clearPendingEditSttState(seg);
-        }
       } else {
         rev.boundary_adjust = { left_delta: lDel, right_delta: rDel };
       }
-      _markReviewDirty();
+      const nextSig = _sttEditSignature(rev);
+      if (prevSig !== nextSig) {
+        _invalidateEditTextForSigChange(rev, seg);
+      }
+      if (!_hasDraftPayload(rev)) {
+        delete state.reviews[ordStr];
+      }
+      if (lDel === 0 && rDel === 0 && state.reviews[ordStr]?.label !== "partial") {
+        _clearPendingEditSttState(seg);
+      }
+      _markReviewDirty(seg.ordinal);
+      _rebuildFiltered(true);
       scheduleSaveReviews(150);
       if (lDel !== 0 || rDel !== 0 || state.reviews[ordStr]?.label === "partial") {
         _scheduleAutoEditStt(seg);
+      } else if (prevSig && !nextSig) {
+        _scheduleAutoRawSttIfEmpty(seg);
       }
       toast.info(
         `窗口已调至 ${targetPad > 0 ? `±${_formatPadValue(targetPad)}s` : "仅片段"}，超出范围的边界已收敛（Ctrl+Z 可撤销）`
       );
+      if (prevSig !== nextSig && state.reviews[ordStr]?.label === "partial") {
+        _warnIfPartialTextCountMismatch(
+          state.reviews[ordStr],
+          baseDur,
+          _getIntervals(state.reviews[ordStr]),
+          lDel,
+          baseDur + rDel
+        );
+      }
     }
 
     _renderDeck();
@@ -4010,8 +6236,11 @@ export function initReviewView(container, ctx) {
   }
 
   function _clearCurrentSelection() {
+    if (state.inlineEditOrd !== null) {
+      _commitInlineEdit({ rerender: false });
+    }
     _closeWaveCtxMenu();
-    if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
+    if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true, { commitInline: true });
     state.currentSegIndex = -1;
     state.hoveredNeighborSegIdx = -1;
     state.transcriptDirtyOrd = null;
@@ -4047,17 +6276,27 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function selectSegment(segIdx, autoPlay = true, { overridePad = null, force = false } = {}) {
-    if (!force && _isInteractionLocked()) return;
+  function _syncActiveSegmentView(
+    segIdx,
+    { autoPlay = false, overridePad = null, keepFocusedTranscript = false, resetTranscriptDirty = true } = {}
+  ) {
     const segs = state.detail?.segments || [];
-    if (segIdx < 0 || segIdx >= segs.length) return;
-    _closeWaveCtxMenu();
-    // Flush any pending transcript/review save before switching
-    if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
+    if (segIdx < 0 || segIdx >= segs.length) {
+      state.currentSegIndex = -1;
+      state.hoveredNeighborSegIdx = -1;
+      if (resetTranscriptDirty) state.transcriptDirtyOrd = null;
+      deck.setNeighbors([]);
+      deck.load({ path: "" });
+      _syncVideoSource(null);
+      _renderVirtualRows();
+      _renderDeck();
+      _renderSpanBar();
+      return;
+    }
 
     state.currentSegIndex = segIdx;
     state.hoveredNeighborSegIdx = -1;
-    state.transcriptDirtyOrd = null;
+    if (resetTranscriptDirty) state.transcriptDirtyOrd = null;
     if (state.selectedSegIndices.size === 0) {
       state.lastAnchorSegIdx = segIdx;
     }
@@ -4081,9 +6320,14 @@ export function initReviewView(container, ctx) {
 
     _scrollSegIntoView(segIdx);
     _renderVirtualRows();
-    _renderDeck();
+    if (!keepFocusedTranscript) {
+      _renderDeck();
+    } else {
+      _syncSegmentOpButtons();
+    }
     _loadSegmentIntoDeck(seg, { autoPlay });
     _syncVideoSource(seg);
+    _renderSpanBar();
     if (seg.stt_pending) {
       _setSaveIndicator("stt", "STT 识别中…");
     } else if (!state.saveTimer && pendingReviewSaves === 0) {
@@ -4093,6 +6337,19 @@ export function initReviewView(container, ctx) {
         _setSaveIndicator("", "就绪");
       }
     }
+  }
+
+  function selectSegment(segIdx, autoPlay = true, { overridePad = null, force = false } = {}) {
+    if (!force && _isInteractionLocked()) return;
+    const segs = state.detail?.segments || [];
+    if (segIdx < 0 || segIdx >= segs.length) return;
+    if (state.inlineEditOrd !== null && Number(segs[segIdx]?.ordinal) !== state.inlineEditOrd) {
+      _commitInlineEdit({ rerender: false });
+    }
+    _closeWaveCtxMenu();
+    // Flush any pending transcript/review save before switching
+    if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
+    _syncActiveSegmentView(segIdx, { autoPlay, overridePad });
   }
 
   function _renderDeck() {
@@ -4114,9 +6371,7 @@ export function initReviewView(container, ctx) {
         if (emptySub) emptySub.textContent = "请先在左上角选择批次，或直接拖入本地音频文件夹导入。";
         if (emptyBtn) emptyBtn.classList.remove("is-hidden");
       }
-      const taEmpty = container.querySelector("#rev-transcript");
-      if (taEmpty) taEmpty.value = "";
-      _syncPartialFullHint(null, null, null);
+      _renderSegmentLangPill(null, null);
       _syncVideoSource(null);
       _syncSegmentOpButtons();
       _syncSttButton();
@@ -4187,32 +6442,8 @@ export function initReviewView(container, ctx) {
       tagsEl.innerHTML = `<span class="muted">未标记污染区间</span>`;
     }
 
-    // Transcript box & segment language pill (supports all 100 Whisper languages)
-    const langPill = container.querySelector("#rev-lang-pill");
-    if (langPill) {
-      const langInfo = _formatLanguageDisplay(seg.language || seg.row?.language || "");
-      if (langInfo) {
-        langPill.textContent = langInfo.short;
-        langPill.title = `识别语种：${langInfo.label}`;
-        langPill.classList.remove("is-hidden");
-      } else {
-        langPill.textContent = "";
-        langPill.title = "";
-        langPill.classList.add("is-hidden");
-      }
-    }
-
-    const ta = container.querySelector("#rev-transcript");
-    const labelEl = container.querySelector("#rev-text-label");
-    if (rev.label === "partial") {
-      labelEl.textContent = "保留段台词";
-      ta.value = rev.partial_text || "";
-    } else {
-      labelEl.textContent = "识别台词";
-      ta.value = rev.revised_text !== undefined && rev.revised_text !== null ? rev.revised_text : seg.text || "";
-    }
-    _syncPartialFullHint(seg, rev, ta);
-    _autoGrowTextarea(ta);
+    // Segment language pill (supports all 100 Whisper languages)
+    _renderSegmentLangPill(seg, rev);
 
     // Decision / Seed pad highlights
     _syncDecisionGridState(seg);
@@ -4222,46 +6453,6 @@ export function initReviewView(container, ctx) {
     }
     _syncSegmentOpButtons();
     _syncSttButton();
-  }
-
-  function _resolveFullTranscriptText(seg, rev) {
-    const raw =
-      rev && rev.revised_text !== undefined && rev.revised_text !== null
-        ? String(rev.revised_text)
-        : String(seg?.text || "");
-    return raw.replace(/[\r\n]+/g, " ").trim();
-  }
-
-  function _syncPartialFullHint(seg, rev, ta = container.querySelector("#rev-transcript")) {
-    const hintEl = container.querySelector("#rev-partial-full-hint");
-    const isPartial = rev?.label === "partial";
-    const fullText = isPartial ? _resolveFullTranscriptText(seg, rev) : "";
-    if (hintEl) {
-      if (isPartial && fullText) {
-        hintEl.textContent = `整句参考（留空将自动截取）：${fullText}`;
-        hintEl.title = fullText;
-        hintEl.classList.remove("is-hidden");
-      } else {
-        hintEl.textContent = "";
-        hintEl.title = "";
-        hintEl.classList.add("is-hidden");
-      }
-    }
-    if (ta) {
-      if (isPartial) {
-        ta.placeholder = fullText
-          ? `${PARTIAL_TRANSCRIPT_PLACEHOLDER}（当前整句：${fullText}）`
-          : PARTIAL_TRANSCRIPT_PLACEHOLDER;
-      } else {
-        ta.placeholder = DEFAULT_TRANSCRIPT_PLACEHOLDER;
-      }
-    }
-  }
-
-  function _autoGrowTextarea(ta) {
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(130, Math.max(54, ta.scrollHeight))}px`;
   }
 
   function _renderAll() {
@@ -4304,6 +6495,41 @@ export function initReviewView(container, ctx) {
     return { dur, effStart, effEnd };
   }
 
+  function _countValidKeepSegments(dur, intervals, effStart = 0, effEnd = dur) {
+    return computeKeepSegments(dur, intervals, effStart, effEnd).filter(
+      ([a, b]) => b - a >= MIN_KEEP_SEGMENT_SEC - 1e-6
+    ).length;
+  }
+
+  function _countManualPartialTextParts(text) {
+    const trimmed = String(text ?? "").trim();
+    if (!trimmed) return 0;
+    const norm = trimmed.replace(/；；/g, ";;");
+    if (norm.includes(";;")) {
+      return norm.split(";;").length;
+    }
+    return trimmed
+      .split(/\r\n|\r|\n/)
+      .map((line) => line.trim())
+      .filter(Boolean).length;
+  }
+
+  function _warnIfPartialTextCountMismatch(rev, dur, intervals, effStart = 0, effEnd = dur) {
+    if (!rev || rev.label !== "partial" || rev.partial_stt_auto) return false;
+    const textCount = _countManualPartialTextParts(rev.partial_text);
+    if (textCount <= 0) return false;
+    const keepCount = _countValidKeepSegments(dur, intervals, effStart, effEnd);
+    if (keepCount <= 0) return false;
+    if ((textCount > 1 || keepCount > 1) && textCount !== keepCount) {
+      toast.warn(
+        `当前保留段为 ${keepCount} 段，手工台词为 ${textCount} 段，已保留原草稿，请核对并用 ;; 或换行重新对齐`,
+        5500
+      );
+      return true;
+    }
+    return false;
+  }
+
   function _handleBoundaryChange(leftDelta, rightDelta) {
     const seg = _seg();
     if (!seg || _isInteractionLocked()) return;
@@ -4316,6 +6542,7 @@ export function initReviewView(container, ctx) {
     const ordStr = String(seg.ordinal);
     _pushUndo([ordStr]);
     const prev = state.reviews[ordStr];
+    const prevSig = _sttEditSignature(prev);
     const entry = prev
       ? { ...prev }
       : {
@@ -4328,26 +6555,25 @@ export function initReviewView(container, ctx) {
     if (isZero) {
       _cancelAutoEditStt(seg);
       delete entry.boundary_adjust;
-      if (entry.boundary_stt_auto) {
-        delete entry.revised_text;
-        delete entry.boundary_stt_auto;
-      }
-      if (!_hasDraftPayload(entry)) {
-        delete state.reviews[ordStr];
-      } else {
-        state.reviews[ordStr] = entry;
-      }
-      if (state.reviews[ordStr]?.label !== "partial") {
-        _clearPendingEditSttState(seg);
-      }
     } else {
       entry.boundary_adjust = {
         left_delta: cleanL,
         right_delta: cleanR,
       };
+    }
+    const nextSig = _sttEditSignature(entry);
+    if (prevSig !== nextSig) {
+      _invalidateEditTextForSigChange(entry, seg);
+    }
+    if (isZero && !_hasDraftPayload(entry)) {
+      delete state.reviews[ordStr];
+    } else {
       state.reviews[ordStr] = entry;
     }
-    _markReviewDirty();
+    if (isZero && state.reviews[ordStr]?.label !== "partial") {
+      _clearPendingEditSttState(seg);
+    }
+    _markReviewDirty(seg.ordinal);
     _rebuildFiltered(true);
     _renderDeck();
     if (!(state.detail?.speakers || []).some((s) => s.speaker_label)) {
@@ -4359,6 +6585,19 @@ export function initReviewView(container, ctx) {
     scheduleSaveReviews(200);
     if (!isZero || state.reviews[ordStr]?.label === "partial") {
       _scheduleAutoEditStt(seg);
+    } else if (prevSig && !nextSig) {
+      _scheduleAutoRawSttIfEmpty(seg);
+    }
+    if (prevSig !== nextSig && state.reviews[ordStr]?.label === "partial") {
+      const segPath = seg.path || seg.file || seg.audio_file || "";
+      const dur = segPath && deck.path === segPath && deck.duration > 0 ? deck.duration : Math.max(0, Number(seg.duration || 0));
+      _warnIfPartialTextCountMismatch(
+        state.reviews[ordStr],
+        dur,
+        _getIntervals(state.reviews[ordStr]),
+        cleanL,
+        dur + cleanR
+      );
     }
   }
 
@@ -4386,21 +6625,26 @@ export function initReviewView(container, ctx) {
       return;
     }
 
+    const batchAtStart = state.currentBatch;
     _cancelAutoEditStt(seg);
     _pushUndo([ordStr]);
+    let prevSig = "";
+    let boundarySigChanged = false;
     if (prev) {
+      prevSig = _sttEditSignature(prev);
       if (prev.boundary_adjust) {
         delete prev.boundary_adjust;
       }
-      if (prev.boundary_stt_auto) {
-        delete prev.revised_text;
-        delete prev.boundary_stt_auto;
+      const nextSig = _sttEditSignature(prev);
+      if (prevSig !== nextSig) {
+        boundarySigChanged = true;
+        _invalidateEditTextForSigChange(prev, seg);
       }
       if (!_hasDraftPayload(prev)) {
         delete state.reviews[ordStr];
       }
     }
-    _markReviewDirty();
+    _markReviewDirty(seg.ordinal);
     const stillPartial = Boolean(state.reviews[ordStr]?.label === "partial");
     if (!stillPartial) {
       _clearPendingEditSttState(seg);
@@ -4414,11 +6658,17 @@ export function initReviewView(container, ctx) {
     if (!seg.video_is_clip && state.videoPreviewEnabled) {
       _syncVideoSource(seg);
     }
-    await saveReviewsNow(true);
+    const saved = await saveReviewsNow(true);
     toast.success("已重置回原始边界", 2000);
+    if (stillPartial && boundarySigChanged && state.reviews[ordStr]?.label === "partial") {
+      _warnIfPartialTextCountMismatch(state.reviews[ordStr], dur, _getIntervals(state.reviews[ordStr]), 0, dur);
+    }
     deck.play(0, false, { previewToEdge: false });
     if (stillPartial) {
       _scheduleAutoEditStt(seg);
+    } else if (saved && state.currentBatch === batchAtStart && prevSig && !_sttEditSignature(state.reviews[ordStr])) {
+      const liveSeg = _locateLiveSegByKey(_segSttKey(seg, batchAtStart), seg.ordinal, seg.filename) || seg;
+      _scheduleAutoRawSttIfEmpty(liveSeg, { delayMs: 150 });
     }
   }
 
@@ -4457,14 +6707,15 @@ export function initReviewView(container, ctx) {
       deck.setIntervals(_getIntervals(state.reviews[ordStr]));
       return;
     }
-    _pushUndo([ordStr]);
-    const nextPartialText = prev.partial_stt_auto ? "" : prev.partial_text || "";
-    state.reviews[ordStr] = {
-      ...(prev.revised_text !== undefined ? { revised_text: prev.revised_text } : {}),
-      ...(prev.boundary_stt_auto ? { boundary_stt_auto: true } : {}),
+    const wasSeedBlocked = _isSeedBlockedLabel(prev.label);
+    _pushUndo([ordStr], { includeSeedState: wasSeedBlocked });
+    const prevSig = _sttEditSignature(prev);
+    const keepManualRevisedText = prev.revised_text !== undefined && !prev.boundary_stt_auto;
+    const nextEntry = {
+      ...(keepManualRevisedText ? { revised_text: prev.revised_text } : {}),
       ...(prev.boundary_adjust ? { boundary_adjust: prev.boundary_adjust } : {}),
       ...(prev.notes !== undefined && prev.notes !== null ? { notes: prev.notes } : {}),
-      partial_text: nextPartialText,
+      partial_text: "",
       ordinal: seg.ordinal,
       filename: seg.filename,
       label: "partial",
@@ -4472,13 +6723,34 @@ export function initReviewView(container, ctx) {
       partial_start: merged[0][0],
       partial_end: merged[0][1],
     };
-    _markReviewDirty();
+    const nextSig = _sttEditSignature(nextEntry);
+    if (prevSig !== nextSig) {
+      _invalidateEditTextForSigChange(nextEntry, seg, { keepRevisedText: true });
+    } else {
+      nextEntry.partial_text = prev.partial_text || "";
+      if (Array.isArray(prev.partial_texts)) {
+        nextEntry.partial_texts = JSON.parse(JSON.stringify(prev.partial_texts));
+      }
+      if (prev.partial_stt_auto) nextEntry.partial_stt_auto = true;
+      if (prev.stt_edit_sig !== undefined) nextEntry.stt_edit_sig = prev.stt_edit_sig;
+      if (prev.language) nextEntry.language = prev.language;
+      if (prev.language_sig !== undefined) nextEntry.language_sig = prev.language_sig;
+    }
+    state.reviews[ordStr] = nextEntry;
+    if (wasSeedBlocked) {
+      _restoreAutoSeedIfNeeded(seg, ordStr);
+    }
+    _markReviewDirty(seg.ordinal);
     deck.setIntervals(merged);
     _rebuildFiltered(true);
     _renderDeck();
+    if (wasSeedBlocked) _updateSeedStats();
     scheduleSaveReviews(150);
-    _scheduleAutoEditStt(seg);
+    if (prevSig !== nextSig || !String(nextEntry.partial_text ?? "").trim()) {
+      _scheduleAutoEditStt(seg);
+    }
     toast.success(`已标记污染区间：${merged.map(([a, b]) => `${a.toFixed(2)}–${b.toFixed(2)}s`).join("; ")}`);
+    _warnIfPartialTextCountMismatch(state.reviews[ordStr], dur, merged, effStart, effEnd);
   }
 
   function _clearPartialIntervals() {
@@ -4490,6 +6762,7 @@ export function initReviewView(container, ctx) {
     }
     const ordStr = String(seg.ordinal);
     const prev = state.reviews[ordStr];
+    const prevSig = _sttEditSignature(prev);
     _cancelAutoEditStt(seg);
     let hasNonZeroBoundary = false;
     if (prev && prev.label === "partial") {
@@ -4502,13 +6775,19 @@ export function initReviewView(container, ctx) {
       delete next.partial_text;
       delete next.partial_texts;
       delete next.partial_stt_auto;
-      hasNonZeroBoundary = Boolean(_sttEditSignature(next));
+      delete next.stt_edit_sig;
+      const nextSig = _sttEditSignature(next);
+      if (next.language_sig && !_sttEditSigMatches(nextSig, next.language_sig)) {
+        delete next.language;
+        delete next.language_sig;
+      }
+      hasNonZeroBoundary = Boolean(nextSig);
       if (!_hasDraftPayload(next)) {
         delete state.reviews[ordStr];
       } else {
         state.reviews[ordStr] = next;
       }
-      _markReviewDirty();
+      _markReviewDirty(seg.ordinal);
       _clearPendingEditSttState(seg);
       scheduleSaveReviews(150);
     } else if (!_sttEditSignature(prev)) {
@@ -4519,6 +6798,8 @@ export function initReviewView(container, ctx) {
     _renderDeck();
     if (hasNonZeroBoundary) {
       _scheduleAutoEditStt(seg);
+    } else if (prevSig && !_sttEditSignature(state.reviews[ordStr])) {
+      _scheduleAutoRawSttIfEmpty(seg);
     }
     toast.info("已清除当前片段的污染区间");
   }
@@ -4550,7 +6831,10 @@ export function initReviewView(container, ctx) {
         ? state.filteredIndices[posBefore - 1]
         : -1;
 
-    _pushUndo([ordStr]);
+    const nextSeedBlocked = _isSeedBlockedLabel(label);
+    const prevSeedBlocked = _isSeedBlockedLabel(prev.label);
+    const affectsSeedState = nextSeedBlocked || prevSeedBlocked;
+    _pushUndo([ordStr], { includeSeedState: affectsSeedState });
     const entry = {
       ordinal: seg.ordinal,
       filename: seg.filename,
@@ -4560,14 +6844,38 @@ export function initReviewView(container, ctx) {
     if (prev.boundary_stt_auto) entry.boundary_stt_auto = true;
     if (prev.boundary_adjust) entry.boundary_adjust = prev.boundary_adjust;
     if (prev.notes !== undefined && prev.notes !== null) entry.notes = prev.notes;
+    const entrySig = _sttEditSignature(entry);
+    if (entrySig) {
+      if (prev.stt_edit_sig && _sttEditSigMatches(entrySig, prev.stt_edit_sig)) {
+        entry.stt_edit_sig = prev.stt_edit_sig;
+      }
+      if (prev.language && prev.language_sig && _sttEditSigMatches(entrySig, prev.language_sig)) {
+        entry.language = prev.language;
+        entry.language_sig = prev.language_sig;
+      }
+    }
     state.reviews[ordStr] = entry;
-    _markReviewDirty();
+    if (nextSeedBlocked) {
+      if (seg.seed_auto === true) {
+        seg._seedAutoBeforeWrong = true;
+      }
+      if (Object.prototype.hasOwnProperty.call(seg, "seed_auto")) {
+        seg.seed_auto = false;
+      }
+      if (state.seedOverrides[ordStr] !== true) {
+        seg.is_seed = false;
+      }
+    } else if (prevSeedBlocked) {
+      _restoreAutoSeedIfNeeded(seg, ordStr);
+    }
+    _markReviewDirty(seg.ordinal);
+    const prevSig = _sttEditSignature(prev);
     const shouldRetranscribeBoundary = Boolean(
-      prev.label === "partial" && !REJECT_LABELS.has(label) && _sttEditSignature(entry)
+      prev.label === "partial" && !REJECT_LABELS.has(label) && entrySig
     );
     if (prev.label === "partial" || REJECT_LABELS.has(label)) {
       _cancelAutoEditStt(seg);
-      if (REJECT_LABELS.has(label) || !_sttEditSignature(entry) || shouldRetranscribeBoundary) {
+      if (REJECT_LABELS.has(label) || !entrySig || shouldRetranscribeBoundary) {
         _clearPendingEditSttState(seg);
       }
     }
@@ -4575,9 +6883,12 @@ export function initReviewView(container, ctx) {
     deck.setIntervals([]);
     _rebuildFiltered(true);
     _renderDeck();
+    _updateSeedStats();
     scheduleSaveReviews(200);
     if (shouldRetranscribeBoundary) {
       _scheduleAutoEditStt(seg);
+    } else if (prevSig && !entrySig && !REJECT_LABELS.has(label)) {
+      _scheduleAutoRawSttIfEmpty(seg);
     }
 
     if (store.settings.auto_next_on_rate) {
@@ -4605,8 +6916,9 @@ export function initReviewView(container, ctx) {
     if (!prev?.label) return;
 
     const wasPartial = prev.label === "partial";
-    _cancelAutoEditStt(seg);
-    _pushUndo([ordStr]);
+    const wasSeedBlocked = _isSeedBlockedLabel(prev.label);
+    const prevSig = _sttEditSignature(prev);
+    _pushUndo([ordStr], { includeSeedState: wasSeedBlocked });
     const next = { ...prev };
     delete next.label;
     delete next.partial_intervals;
@@ -4615,23 +6927,40 @@ export function initReviewView(container, ctx) {
     delete next.partial_text;
     delete next.partial_texts;
     delete next.partial_stt_auto;
-    const hasNonZeroBoundary = Boolean(_sttEditSignature(next));
+    const nextSig = _sttEditSignature(next);
+    if (prevSig !== nextSig) {
+      _cancelAutoEditStt(seg);
+    }
+    if (next.stt_edit_sig && !_sttEditSigMatches(nextSig, next.stt_edit_sig)) {
+      delete next.stt_edit_sig;
+    }
+    if (next.language_sig && !_sttEditSigMatches(nextSig, next.language_sig)) {
+      delete next.language;
+      delete next.language_sig;
+    }
+    const hasNonZeroBoundary = Boolean(nextSig);
     if (!_hasDraftPayload(next)) {
       delete state.reviews[ordStr];
     } else {
       state.reviews[ordStr] = next;
     }
-    _markReviewDirty();
-    if (wasPartial || !hasNonZeroBoundary) {
+    if (wasSeedBlocked) {
+      _restoreAutoSeedIfNeeded(seg, ordStr);
+    }
+    _markReviewDirty(seg.ordinal);
+    if (prevSig !== nextSig) {
       _clearPendingEditSttState(seg);
     }
 
     deck.setIntervals([]);
     _rebuildFiltered(true);
     _renderDeck();
+    _updateSeedStats();
     scheduleSaveReviews(200);
     if (wasPartial && hasNonZeroBoundary) {
       _scheduleAutoEditStt(seg);
+    } else if (prevSig && !hasNonZeroBoundary) {
+      _scheduleAutoRawSttIfEmpty(seg);
     }
   }
 
@@ -4716,17 +7045,6 @@ export function initReviewView(container, ctx) {
         target_speaker: opSnap.target,
       });
       const updated = res?.detail || res;
-      _pushBatchEditUndo({
-        label: opSnap.isPartial ? `改归 ${opSnap.target}（保留混入）` : `归入 ${opSnap.target}`,
-        prevOrdinal: opSnap.prevOrd,
-        prevSpeaker: opSnap.prevSpeaker,
-        prevFilter: opSnap.prevFilter,
-        prevSearch: opSnap.prevSearch,
-        prevSeedMode: opSnap.prevSeedMode,
-        prevContextPad: opSnap.savedPad,
-        prevContextPadCustomized: opSnap.savedCust,
-        affectedPaths: [opSnap.affectedPath].filter(Boolean),
-      });
       if (updated) {
         _applyBatchDetail(updated, {
           keepSpeaker: true,
@@ -4736,6 +7054,19 @@ export function initReviewView(container, ctx) {
           requestSaveSeq,
         });
       }
+      _pushBatchEditUndo({
+        label: opSnap.isPartial ? `改归 ${opSnap.target}（保留混入）` : `归入 ${opSnap.target}`,
+        opId: res?.op_id ?? res?.undo_op_id ?? null,
+        syncDetail: updated || null,
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+        prevFilter: opSnap.prevFilter,
+        prevSearch: opSnap.prevSearch,
+        prevSeedMode: opSnap.prevSeedMode,
+        prevContextPad: opSnap.savedPad,
+        prevContextPadCustomized: opSnap.savedCust,
+        affectedPaths: [opSnap.affectedPath].filter(Boolean),
+      });
       toast.success(
         opSnap.isPartial ? `已改归「${opSnap.target}」（保留部分混入）` : `已确认为「${opSnap.target}」`,
         1800
@@ -4750,26 +7081,49 @@ export function initReviewView(container, ctx) {
   }
 
   async function _openPartialModal(seg, prev) {
+    const modalBatch = state.currentBatch;
+    const modalDetailGen = state.detailReqSeq;
     const existing = _getIntervals(prev);
-    const defaultVal = existing.map(([a, b]) => `${Number(a).toFixed(2)}-${Number(b).toFixed(2)}`).join("; ");
+    const initialIntervalEntries = existing
+      .filter((pair) => Array.isArray(pair) && pair.length >= 2)
+      .map(([a, b]) => {
+        const na = Number(a);
+        const nb = Number(b);
+        return {
+          pair: [na, nb],
+          startText: na.toFixed(2),
+          endText: nb.toFixed(2),
+        };
+      })
+      .filter((item) => Number.isFinite(item.pair[0]) && Number.isFinite(item.pair[1]) && item.pair[1] > item.pair[0]);
+    const defaultVal = initialIntervalEntries.map((item) => `${item.startText}-${item.endText}`).join("; ");
     const { dur } = _segEffectiveBounds(seg, prev);
+    const normPartialText = (val) => String(val ?? "").replace(/\r\n?/g, "\n");
+    let initialText = normPartialText(prev?.partial_text);
+    const hadAutoPartial = Boolean(prev?.partial_stt_auto);
+    let modalHandle = null;
+    const untrackModal = _trackReviewModal(() => {
+      if (modalHandle?.close) modalHandle.close();
+      else if (!modal.isLocked?.()) modal.close?.();
+    });
 
-    modal.open({
+    modalHandle = modal.open({
       title: `标记部分混入 #${String(seg.ordinal).padStart(3, "0")}`,
       bodyHtml: `
         <label style="font-size:12px;font-weight:550;">污染区间</label>
         <input class="input mono" id="pm-intervals" type="text" value="${escapeHtml(defaultVal)}" placeholder="0.50-1.20; 2.80-3.40" />
         <label style="font-size:12px;font-weight:550;">保留段文本</label>
-        <input class="input" id="pm-text" type="text" value="${escapeHtml(prev.partial_text || "")}" placeholder="多段以 ;; 分隔，留空自动截取" />
+        <textarea class="textarea" id="pm-text" rows="2" placeholder="每行对应一段保留语音（或以 ;; 分隔），留空自动截取">${escapeHtml(prev.partial_text || "")}</textarea>
       `,
       footerButtons: [
         {
           label: "改用波形拖拽标记",
           className: "btn-ghost",
           onClick: ({ close }) => {
+            if (_isReviewModalStale(modalBatch, modalDetailGen, close)) return;
             close();
-            _setToolMode("mark");
-            toast.info("已开启「标记混入」模式，直接在波形上按住拖拽即可画出红区");
+            _setToolMode(null);
+            toast.info("直接在波形上按住鼠标左键拖拽即可标记红色混入区间");
           },
         },
         { label: "取消", className: "btn-ghost" },
@@ -4778,8 +7132,9 @@ export function initReviewView(container, ctx) {
           className: "btn-primary",
           onClick: ({ body, close }) => {
             if (_isInteractionLocked()) return;
+            if (_isReviewModalStale(modalBatch, modalDetailGen, close)) return;
             const raw = body.querySelector("#pm-intervals").value.trim();
-            const pText = body.querySelector("#pm-text").value;
+            const pText = normPartialText(body.querySelector("#pm-text").value);
             if (!raw) {
               toast.warn("请输入至少一个污染区间，或改用波形拖拽标记");
               return;
@@ -4788,22 +7143,48 @@ export function initReviewView(container, ctx) {
             const prevLive = state.reviews[ordStr] || prev || {};
             const { dur: liveDur, effStart, effEnd } = _segEffectiveBounds(seg, prevLive);
             const checkDur = liveDur || dur;
-            const parsed = [];
+            const parsedTokens = [];
             for (const part of raw.split(/[;；]/)) {
               const m = part.trim().match(/^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$/);
               if (!m) {
                 toast.error(`区间格式无效：${part}`);
                 return;
               }
-              const a = Number(m[1]);
-              const b = Number(m[2]);
-              if (!(0 <= a && a < b && b <= checkDur + 0.02)) {
-                toast.error(`区间 ${a}-${b} 超出片段范围 (0–${checkDur.toFixed(2)}s)`);
-                return;
-              }
-              parsed.push([a, Math.min(b, checkDur)]);
+              parsedTokens.push({
+                startText: m[1],
+                endText: m[2],
+                a: Number(m[1]),
+                b: Number(m[2]),
+              });
             }
-            const merged = mergeIntervals(parsed, checkDur);
+            const intervalsInputUnchanged =
+              initialIntervalEntries.length > 0 &&
+              parsedTokens.length === initialIntervalEntries.length &&
+              parsedTokens.every(
+                (tok, idx) =>
+                  tok.startText === initialIntervalEntries[idx].startText &&
+                  tok.endText === initialIntervalEntries[idx].endText
+              );
+            let merged;
+            if (intervalsInputUnchanged) {
+              merged = initialIntervalEntries.map((item) => [item.pair[0], item.pair[1]]);
+              for (const [a, b] of merged) {
+                if (!(0 <= a && a < b && b <= checkDur + 0.02)) {
+                  toast.error(`区间 ${a.toFixed(2)}-${b.toFixed(2)} 超出片段范围 (0–${checkDur.toFixed(2)}s)`);
+                  return;
+                }
+              }
+            } else {
+              const parsed = [];
+              for (const { a, b } of parsedTokens) {
+                if (!(0 <= a && a < b && b <= checkDur + 0.02)) {
+                  toast.error(`区间 ${a}-${b} 超出片段范围 (0–${checkDur.toFixed(2)}s)`);
+                  return;
+                }
+                parsed.push([a, Math.min(b, checkDur)]);
+              }
+              merged = mergeIntervals(parsed, checkDur);
+            }
             if (!merged.length) {
               toast.error("有效污染区间为空或过短（单段需至少 0.01 秒）");
               return;
@@ -4831,19 +7212,29 @@ export function initReviewView(container, ctx) {
             const intervalsChanged =
               prevLive.label !== "partial" ||
               JSON.stringify(prevIntervalsNorm) !== JSON.stringify(nextIntervalsNorm);
-            const trimmedPText = String(pText ?? "").trim();
+            const textEdited = pText !== initialText;
+            if (!intervalsChanged && !textEdited && prevLive.label === "partial") {
+              close();
+              return;
+            }
+            const trimmedPText = pText.trim();
+            const dropStalePartialText = intervalsChanged && !textEdited;
             const unchangedAutoPartial =
               !intervalsChanged &&
-              Boolean(prevLive.partial_stt_auto) &&
-              pText === (prevLive.partial_text || "");
+              !textEdited &&
+              hadAutoPartial &&
+              Boolean(prevLive.partial_stt_auto);
+            const effectivePartialText = dropStalePartialText || trimmedPText === "" ? "" : pText;
+            const effectiveTrimmedText = effectivePartialText.trim();
 
-            _pushUndo([ordStr]);
+            const wasSeedBlocked = _isSeedBlockedLabel(prevLive.label);
+            _pushUndo([ordStr], { includeSeedState: wasSeedBlocked });
+            const keepManualRevisedText = prevLive.revised_text !== undefined && !prevLive.boundary_stt_auto;
             const nextReview = {
-              ...(prevLive.revised_text !== undefined ? { revised_text: prevLive.revised_text } : {}),
-              ...(prevLive.boundary_stt_auto ? { boundary_stt_auto: true } : {}),
+              ...(keepManualRevisedText ? { revised_text: prevLive.revised_text } : {}),
               ...(prevLive.boundary_adjust ? { boundary_adjust: prevLive.boundary_adjust } : {}),
               ...(prevLive.notes !== undefined && prevLive.notes !== null ? { notes: prevLive.notes } : {}),
-              partial_text: trimmedPText === "" ? "" : pText,
+              partial_text: effectivePartialText,
               ordinal: seg.ordinal,
               filename: seg.filename,
               label: "partial",
@@ -4853,28 +7244,42 @@ export function initReviewView(container, ctx) {
             };
             if (unchangedAutoPartial) {
               nextReview.partial_stt_auto = true;
-              if (Array.isArray(prevLive.partial_texts)) {
-                nextReview.partial_texts = prevLive.partial_texts;
+            }
+            if (!intervalsChanged && !textEdited && !dropStalePartialText && Array.isArray(prevLive.partial_texts)) {
+              nextReview.partial_texts = JSON.parse(JSON.stringify(prevLive.partial_texts));
+            }
+            const nextReviewSig = _sttEditSignature(nextReview);
+            if (!intervalsChanged && nextReviewSig) {
+              if (unchangedAutoPartial && prevLive.stt_edit_sig && _sttEditSigMatches(nextReviewSig, prevLive.stt_edit_sig)) {
+                nextReview.stt_edit_sig = prevLive.stt_edit_sig;
+              }
+              if (prevLive.language && prevLive.language_sig && _sttEditSigMatches(nextReviewSig, prevLive.language_sig)) {
+                nextReview.language = prevLive.language;
+                nextReview.language_sig = prevLive.language_sig;
               }
             }
             state.reviews[ordStr] = nextReview;
-            const partialDirtySeq = _markReviewDirty();
+            if (wasSeedBlocked) {
+              _restoreAutoSeedIfNeeded(seg, ordStr);
+            }
+            const partialDirtySeq = _markReviewDirty(seg.ordinal);
 
             const ordNum = Number(seg.ordinal);
             const segKey = _segSttKey(seg);
-            if (intervalsChanged && trimmedPText === "") {
+            if (dropStalePartialText || (intervalsChanged && effectiveTrimmedText === "")) {
+              _clearManualTranscriptTracking(ordNum, { fields: ["partial_text"] });
               _scheduleAutoEditStt(seg);
-            } else if (trimmedPText !== "" && !unchangedAutoPartial) {
+            } else if (effectiveTrimmedText !== "" && !unchangedAutoPartial) {
               _cancelAutoEditStt(segKey || seg);
               _clearPendingEditSttState(seg);
               state.transcriptDraftSeq += 1;
               state.transcriptDraftOrd = seg.ordinal;
               if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
               _markManualTextDirty(ordNum, partialDirtySeq);
-            } else if (!intervalsChanged && trimmedPText === "") {
+            } else if (!intervalsChanged && effectiveTrimmedText === "") {
               _cancelAutoEditStt(segKey || seg);
               _clearPendingEditSttState(seg);
-              if (String(prevLive.partial_text ?? "").trim() !== "") {
+              if (textEdited && String(prevLive.partial_text ?? "").trim() !== "") {
                 state.transcriptDraftSeq += 1;
                 state.transcriptDraftOrd = seg.ordinal;
                 if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
@@ -4885,15 +7290,24 @@ export function initReviewView(container, ctx) {
             deck.setIntervals(merged);
             _rebuildFiltered(true);
             _renderDeck();
+            if (wasSeedBlocked) _updateSeedStats();
             scheduleSaveReviews(150);
             close();
+            _warnIfPartialTextCountMismatch(nextReview, checkDur, merged, effStart, effEnd);
           },
         },
       ],
       onMount: ({ body }) => {
+        const pmText = body.querySelector("#pm-text");
+        if (pmText) {
+          pmText.value = normPartialText(prev?.partial_text);
+          initialText = normPartialText(pmText.value);
+        }
         body.querySelector("#pm-intervals")?.focus();
       },
+      onClose: () => untrackModal(),
     });
+    if (modalHandle === null) untrackModal();
   }
 
   function stepSegment(delta) {
@@ -4935,7 +7349,45 @@ export function initReviewView(container, ctx) {
   function _handleLlmCorrectionProgress(ev) {
     if (!ev || typeof ev !== "object") return;
     const job = activeLlmCorrectJob;
-    const refs = job?.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
+    if (!job) return;
+
+    const normPath = (p) => String(p || "").replace(/\\/g, "/").trim();
+    const jobBatch = String(job.batch || job.batchName || "").trim();
+    const jobBatchPath = normPath(job.batchPath);
+    const jobId = job.jobId !== undefined && job.jobId !== null ? String(job.jobId).trim() : "";
+
+    const evBatch = String(ev.batch ?? ev.result?.batch ?? "").trim();
+    const evBatchPath = normPath(ev.batch_path ?? ev.result?.batch_path ?? "");
+    const rawEvJobId = ev.job_id ?? ev.result?.job_id;
+    const evJobId = rawEvJobId !== undefined && rawEvJobId !== null ? String(rawEvJobId).trim() : "";
+
+    // Reject events from any other batch before buffering or touching UI, busy state, or reviews
+    if (evBatch && evBatch !== jobBatch) return;
+    if (evBatchPath && jobBatchPath && evBatchPath !== jobBatchPath) return;
+
+    // Buffer early events arriving before POST /llm-correct returns so fast completions are never dropped
+    if (!job.submitted) {
+      if (!Array.isArray(job.earlyEvents)) job.earlyEvents = [];
+      job.earlyEvents.push(ev);
+      return;
+    }
+
+    if (evJobId && jobId && evJobId !== jobId) return;
+
+    const curBatch = String(state.currentBatch || "").trim();
+    const curBatchPath = normPath(state.detail?.path);
+    const matchesCurrentBatch = Boolean(
+      curBatch &&
+        curBatch === jobBatch &&
+        (!evBatch || evBatch === curBatch) &&
+        (!evBatchPath || !curBatchPath || evBatchPath === curBatchPath)
+    );
+    if (!matchesCurrentBatch && ev.status !== "complete" && ev.status !== "error") {
+      return;
+    }
+
+    const modalRefsActive = job.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
+    const refs = matchesCurrentBatch ? modalRefsActive : null;
 
     if (refs) {
       refs.progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
@@ -4958,7 +7410,7 @@ export function initReviewView(container, ctx) {
       let appliedCount = 0;
       let preservedLocalCount = 0;
 
-      if (job && state.currentBatch === job.batchName && res.reviews && typeof res.reviews === "object") {
+      if (matchesCurrentBatch && res.reviews && typeof res.reviews === "object") {
         mergedHere = true;
         const serverReviews = res.reviews;
         const baseReviews = job.baselineReviews || {};
@@ -4972,7 +7424,18 @@ export function initReviewView(container, ctx) {
         const mergedReviews = JSON.parse(JSON.stringify(state.reviews || {}));
         const undoSnapshot = {};
         const appliedOrds = new Set();
+        const resaveOrds = new Set();
         let needsResave = false;
+
+        const activeInlineEl = _getActiveInlineEditEl();
+        const activeInlineOrd =
+          state.inlineEditOrd !== null && Number.isFinite(Number(state.inlineEditOrd))
+            ? Number(state.inlineEditOrd)
+            : null;
+        const activeInlineVal = activeInlineEl ? activeInlineEl.value : state.inlineEditDraftVal;
+        const hasDirtyInlineEdit = Boolean(
+          activeInlineOrd !== null && activeInlineVal !== state.inlineEditInitialVal
+        );
 
         const allKeys = new Set([
           ...Object.keys(baseReviews),
@@ -5027,7 +7490,11 @@ export function initReviewView(container, ctx) {
           const segKey = seg ? _segSttKey(seg) : "";
           const segManualSeq = (segKey && state.manualEditSeqBySeg.get(segKey)) || 0;
           const ordNum = Number(k);
+          const isInlineEditingOrd = Boolean(
+            hasDirtyInlineEdit && Number.isFinite(ordNum) && ordNum === activeInlineOrd
+          );
           const isActivelyEditingOrd =
+            isInlineEditingOrd ||
             (Number.isFinite(ordNum) && state.manualTextVersions.has(ordNum)) ||
             (state.transcriptDirtyOrd !== null && Number(state.transcriptDirtyOrd) === ordNum) ||
             (state.transcriptDraftSeq > state.transcriptSavedSeq &&
@@ -5073,14 +7540,27 @@ export function initReviewView(container, ctx) {
 
           if (JSON.stringify(mergedReviews[k] ?? null) !== JSON.stringify(srvRev ?? null)) {
             needsResave = true;
+            if (Number.isFinite(ordNum)) resaveOrds.add(ordNum);
           }
         }
 
+        if (Object.prototype.hasOwnProperty.call(res, "review_revision")) {
+          state.reviewRevision = _normalizeReviewRevision(res.review_revision);
+        }
+
         if (appliedCount > 0) {
+          const undoAudioIdentities = {};
+          for (const ordKey of Object.keys(undoSnapshot)) {
+            const seg = segByOrd.get(ordKey);
+            if (seg) {
+              undoAudioIdentities[ordKey] = _segAudioIdentity(seg);
+            }
+          }
           state.undoStack.push({
             kind: "review",
             label: "LLM 字幕纠偏",
             snapshot: undoSnapshot,
+            audioIdentities: undoAudioIdentities,
             segIndex: state.currentSegIndex >= 0 ? state.currentSegIndex : job.segIndex,
           });
           if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
@@ -5089,48 +7569,59 @@ export function initReviewView(container, ctx) {
 
         state.reviews = mergedReviews;
         if (state.detail) {
-          state.detail.reviews = JSON.parse(JSON.stringify(mergedReviews));
+          state.detail.reviews = JSON.parse(JSON.stringify(needsResave ? serverReviews : mergedReviews));
         }
         for (const ordKey of appliedOrds) {
           const seg = segByOrd.get(ordKey);
           const sKey = seg ? _segSttKey(seg) : "";
-          if (sKey) state.recentSttByFile.delete(sKey);
-          state.recentSttByFile.delete(`ord:${ordKey}`);
+          if (seg) {
+            _cancelAutoEditStt(seg);
+            _clearPendingEditSttState(seg);
+            seg.stt_pending = false;
+          } else if (sKey) {
+            _cancelAutoEditStt(sKey);
+            state.autoSttPending.delete(sKey);
+            state.autoSttRequestDraftSeq.delete(sKey);
+          }
+          if (sKey) {
+            state.sttStartPending.delete(sKey);
+          }
+          const ordTrackKey = _sttOrdKey(ordKey);
+          if (ordTrackKey) state.sttStartPending.delete(ordTrackKey);
+          _deleteRecentSttForSeg(seg, ordKey);
         }
         if (needsResave) {
-          _markReviewDirty();
+          _markReviewDirty(resaveOrds);
           scheduleSaveReviews(150);
         }
-        _rebuildFiltered(true);
-        const curSeg = _seg();
-        const ta = container.querySelector("#rev-transcript");
-        const curKey = curSeg ? String(curSeg.ordinal) : "";
-        const keepFocusedTranscript = Boolean(
-          ta && document.activeElement === ta && curKey && !appliedOrds.has(curKey)
-        );
-        if (!keepFocusedTranscript) {
-          _renderDeck();
-        } else {
-          _syncSttButton();
-          _syncUndoButton();
-          _syncLlmCorrectButton();
+        if (
+          !hasDirtyInlineEdit &&
+          activeInlineOrd !== null &&
+          appliedOrds.has(String(activeInlineOrd))
+        ) {
+          _syncCleanInlineEditFromSeg(segByOrd.get(String(activeInlineOrd)));
         }
+        _rebuildFiltered(true);
+        _renderVirtualRows();
+        _renderDeck();
       }
 
-      if (refs) {
-        refs.closeModal();
+      if (modalRefsActive) {
+        modalRefsActive.closeModal();
       }
 
       const displayUpdated = mergedHere ? appliedCount : updatedCount;
       const failNote = failedBatches > 0 ? `（${failedBatches} 批失败）` : "";
       const keptNote = preservedLocalCount > 0 ? `，保留 ${preservedLocalCount} 句人工修改` : "";
+      const batchPrefix = !mergedHere && jobBatch ? `批次「${jobBatch}」` : "";
+      const undoNote = mergedHere && appliedCount > 0 ? "（按 Ctrl+Z 可撤销）" : "";
       if (displayUpdated > 0) {
         toast.success(
-          `已纠偏 ${displayUpdated} 句${keptNote}，未变化 ${unchangedCount} 句${failNote}（按 Ctrl+Z 可撤销）`,
+          `${batchPrefix}已纠偏 ${displayUpdated} 句${keptNote}，未变化 ${unchangedCount} 句${failNote}${undoNote}`,
           5200
         );
       } else {
-        toast.info(`已纠偏 0 句${keptNote}，未变化 ${unchangedCount} 句${failNote}`, 4200);
+        toast.info(`${batchPrefix}已纠偏 0 句${keptNote}，未变化 ${unchangedCount} 句${failNote}`, 4200);
       }
       return;
     }
@@ -5140,10 +7631,10 @@ export function initReviewView(container, ctx) {
       llmCorrectBusy = false;
       _syncLlmCorrectButton();
       const errMsg = ev.error || ev.message || "未知错误";
-      if (refs) {
-        refs.progWrap?.classList.add("is-error");
-        if (refs.msgEl) refs.msgEl.textContent = `纠偏失败：${errMsg}`;
-        refs.restoreControls();
+      if (modalRefsActive) {
+        modalRefsActive.progWrap?.classList.add("is-error");
+        if (modalRefsActive.msgEl) modalRefsActive.msgEl.textContent = `纠偏失败：${errMsg}`;
+        modalRefsActive.restoreControls();
       }
       toast.error(`LLM 字幕纠偏失败：${errMsg}`, 6500);
     }
@@ -5164,8 +7655,8 @@ export function initReviewView(container, ctx) {
     const totalSegs = segs.length;
     const withTextAll = segs.filter((s) => !_isSegTranscriptEmpty(s)).length;
     const subCtxCount = segs.filter(_hasSubtitleContext).length;
-    const activeSpk = String(state.activeSpeaker || "");
-    const hasActiveSpk = Boolean(activeSpk && activeSpk !== REMAINING_SPEAKER_KEY);
+    const activeSpk = _activeSpeakerName();
+    const hasActiveSpk = Boolean(activeSpk);
     const withTextSpk = hasActiveSpk
       ? segs.filter((s) => s.speaker_label === activeSpk && !_isSegTranscriptEmpty(s)).length
       : 0;
@@ -5178,11 +7669,19 @@ export function initReviewView(container, ctx) {
       String(s.llm_base_url || "").trim() && String(s.llm_model || "").trim() && s.llm_api_key_set
     );
 
+    const modalBatch = state.currentBatch;
+    const modalDetailGen = state.detailReqSeq;
     let selectedScope = "all";
     let subtitlePath = "";
     let modalRefs = null;
+    let modalHandle = null;
+    const untrackModal = _trackReviewModal(() => {
+      if (llmCorrectBusy) return;
+      if (modalHandle?.close) modalHandle.close();
+      else if (!modal.isLocked?.()) modal.close?.();
+    });
 
-    modal.open({
+    modalHandle = modal.open({
       title: "LLM 字幕纯文本纠偏",
       size: "md",
       closeOnBackdrop: true,
@@ -5277,7 +7776,12 @@ export function initReviewView(container, ctx) {
           className: "btn-primary",
           disabled: !llmConfigured,
           onClick: async ({ body, footer, close, button }) => {
-            if (!llmConfigured || llmCorrectBusy || !state.currentBatch) return;
+            if (!llmConfigured || llmCorrectBusy || _isInteractionLocked() || !state.currentBatch) return;
+            if (_isReviewModalStale(modalBatch, modalDetailGen, close)) return;
+            if (_isRegroupPending()) {
+              toast.warn(REGROUP_PENDING_HINT);
+              return;
+            }
             const progWrap = body.querySelector("#llm-prog-wrap");
             const msgEl = body.querySelector("#llm-prog-msg");
             const pctEl = body.querySelector("#llm-prog-pct");
@@ -5306,42 +7810,28 @@ export function initReviewView(container, ctx) {
               button.textContent = "开始纠偏";
             };
 
-            // Flush any pending unsaved transcript / label edits before server reads reviews
-            const saved = await flushPendingSave();
-            if (!saved) {
-              toast.error("当前标注尚未保存成功，无法启动 LLM 字幕纠偏");
-              return;
+            // Acquire lock, allocate request token & snapshot immutable parameters BEFORE the first await
+            const reqToken = ++llmCorrectSeq;
+            const llmSnap = Object.freeze({
+              batchId: state.currentBatch,
+              scope: selectedScope,
+              speaker: selectedScope === "speaker" && activeSpk ? activeSpk : "",
+              ordinal: selectedScope === "current" && curSeg ? Number(curSeg.ordinal) : null,
+              subtitlePath: subtitlePath || "",
+              segIndex: state.currentSegIndex,
+            });
+            const payload = { scope: llmSnap.scope };
+            if (llmSnap.speaker) {
+              payload.speaker = llmSnap.speaker;
+            } else if (llmSnap.ordinal != null && Number.isFinite(llmSnap.ordinal)) {
+              payload.ordinal = llmSnap.ordinal;
             }
-
-            const batchName = state.currentBatch;
-            const baselineReviews = JSON.parse(JSON.stringify(state.reviews || {}));
-            const baselineTextByOrd = {};
-            for (const sItem of state.detail?.segments || []) {
-              if (!sItem || sItem.ordinal == null) continue;
-              const k = String(sItem.ordinal);
-              const revItem = baselineReviews[k];
-              const isPartial = revItem?.label === "partial";
-              baselineTextByOrd[k] = {
-                isPartial,
-                text: isPartial
-                  ? String(revItem?.partial_text ?? "")
-                  : revItem && revItem.revised_text !== undefined && revItem.revised_text !== null
-                  ? String(revItem.revised_text)
-                  : String(sItem.text ?? sItem.raw_text ?? ""),
-              };
-            }
-            const segIndex = state.currentSegIndex;
-            const payload = { scope: selectedScope };
-            if (selectedScope === "speaker" && activeSpk) {
-              payload.speaker = activeSpk;
-            } else if (selectedScope === "current" && curSeg) {
-              payload.ordinal = Number(curSeg.ordinal);
-            }
-            if (subtitlePath) {
-              payload.subtitle_path = subtitlePath;
+            if (llmSnap.subtitlePath) {
+              payload.subtitle_path = llmSnap.subtitlePath;
             }
 
             llmCorrectBusy = true;
+            const releaseActionLock = _acquireActionLock();
             _syncLlmCorrectButton();
             setModalDisabled(true);
             button.textContent = "纠偏中…";
@@ -5361,27 +7851,174 @@ export function initReviewView(container, ctx) {
               closeModal: close,
               closed: false,
             };
-            activeLlmCorrectJob = {
-              batchName,
-              baselineReviews,
-              baselineTextByOrd,
+            const jobRef = {
+              token: reqToken,
+              batch: llmSnap.batchId,
+              batchName: llmSnap.batchId,
+              batchPath: String(state.detail?.path || ""),
+              jobId: "",
+              submitted: false,
+              earlyEvents: [],
+              reconnectedBeforeSubmit: false,
+              baselineReviews: {},
+              baselineTextByOrd: {},
               startDraftSeq: state.transcriptDraftSeq,
-              segIndex,
+              segIndex: llmSnap.segIndex,
               modalRefs,
+            };
+            activeLlmCorrectJob = jobRef;
+
+            const cleanupOwnedJob = () => {
+              if (activeLlmCorrectJob?.token === reqToken) {
+                activeLlmCorrectJob = null;
+                llmCorrectBusy = false;
+                _syncLlmCorrectButton();
+                return true;
+              }
+              return false;
             };
 
             try {
-              await api.post(`/api/batches/${encodeURIComponent(batchName)}/llm-correct`, payload);
+              // Flush any pending unsaved transcript / label edits before server reads reviews
+              const saved = await flushPendingSave();
+              if (!saved) {
+                const owned = cleanupOwnedJob();
+                if (owned && modalRefs && !modalRefs.closed) {
+                  progWrap?.classList.add("is-error");
+                  if (msgEl) msgEl.textContent = "标注保存失败，已取消启动纠偏";
+                  restoreControls();
+                }
+                toast.error("当前标注尚未保存成功，无法启动 LLM 字幕纠偏");
+                return;
+              }
+
+              if (activeLlmCorrectJob?.token !== reqToken || state.currentBatch !== llmSnap.batchId) {
+                cleanupOwnedJob();
+                return;
+              }
+
+              const baselineReviews = JSON.parse(JSON.stringify(state.reviews || {}));
+              const baselineTextByOrd = {};
+              for (const sItem of state.detail?.segments || []) {
+                if (!sItem || sItem.ordinal == null) continue;
+                const k = String(sItem.ordinal);
+                const revItem = baselineReviews[k];
+                const isPartial = revItem?.label === "partial";
+                baselineTextByOrd[k] = {
+                  isPartial,
+                  text: isPartial
+                    ? String(revItem?.partial_text ?? "")
+                    : revItem && revItem.revised_text !== undefined && revItem.revised_text !== null
+                    ? String(revItem.revised_text)
+                    : String(sItem.text ?? sItem.raw_text ?? ""),
+                };
+              }
+              jobRef.baselineReviews = baselineReviews;
+              jobRef.baselineTextByOrd = baselineTextByOrd;
+              jobRef.startDraftSeq = state.transcriptDraftSeq;
+              jobRef.batchPath = String(state.detail?.path || jobRef.batchPath || "");
+
+              const startRes = await api.post(`/api/batches/${encodeURIComponent(llmSnap.batchId)}/llm-correct`, payload);
+              if (activeLlmCorrectJob?.token !== reqToken) {
+                return;
+              }
+              if (startRes && typeof startRes === "object") {
+                const respJobId = startRes.job_id ?? startRes.id;
+                if (respJobId !== undefined && respJobId !== null && String(respJobId).trim() !== "") {
+                  jobRef.jobId = String(respJobId).trim();
+                }
+                if (startRes.batch && String(startRes.batch).trim()) {
+                  jobRef.batch = String(startRes.batch).trim();
+                  jobRef.batchName = jobRef.batch;
+                }
+                if (startRes.batch_path && String(startRes.batch_path).trim()) {
+                  jobRef.batchPath = String(startRes.batch_path).trim();
+                }
+                const syncStatus = String(startRes.status || "").trim();
+                if (syncStatus === "complete" || syncStatus === "error") {
+                  jobRef.submitted = true;
+                  jobRef.earlyEvents = [];
+                  _handleLlmCorrectionProgress({
+                    ...startRes,
+                    status: syncStatus,
+                    batch: startRes.batch ?? jobRef.batch,
+                    batch_path: startRes.batch_path ?? jobRef.batchPath,
+                    job_id: startRes.job_id ?? jobRef.jobId,
+                    result:
+                      syncStatus === "complete"
+                        ? startRes.result && typeof startRes.result === "object"
+                          ? startRes.result
+                          : startRes
+                        : startRes.result,
+                  });
+                  return;
+                }
+                if (startRes.started === false) {
+                  const owned = cleanupOwnedJob();
+                  if (owned && modalRefs && !modalRefs.closed) {
+                    progWrap?.classList.add("is-error");
+                    if (msgEl) msgEl.textContent = startRes.error || startRes.message || "未能启动 LLM 字幕纠偏";
+                    restoreControls();
+                  }
+                  if (startRes.error) {
+                    toast.error(`LLM 字幕纠偏失败：${startRes.error}`, 5500);
+                  } else if (startRes.message) {
+                    toast.info(startRes.message, 4200);
+                  }
+                  return;
+                }
+              }
+              jobRef.submitted = true;
+              const bufferedEvents = Array.isArray(jobRef.earlyEvents) ? jobRef.earlyEvents.splice(0) : [];
+              for (const earlyEv of bufferedEvents) {
+                if (activeLlmCorrectJob !== jobRef) break;
+                _handleLlmCorrectionProgress(earlyEv);
+              }
+              if (activeLlmCorrectJob === jobRef && jobRef.reconnectedBeforeSubmit) {
+                try {
+                  const probe = await api.get("/api/jobs/state");
+                  if (activeLlmCorrectJob === jobRef && (probe?.activity ?? null) !== "llm_correction") {
+                    const refs = jobRef.modalRefs && !jobRef.modalRefs.closed ? jobRef.modalRefs : null;
+                    cleanupOwnedJob();
+                    if (refs) refs.closeModal();
+                    if (state.currentBatch && !state.batchSwitching && !state.segmentOpBusy) {
+                      const targetBatch = state.currentBatch;
+                      if (state.saveTimer) {
+                        clearTimeout(state.saveTimer);
+                        state.saveTimer = null;
+                      }
+                      const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+                      if (state.currentBatch === targetBatch) {
+                        const mergeInfo = _mergeServerDetailWithLocalDirty(latestDetail, {
+                          keepSpeaker: true,
+                          keepOrdinal: _seg()?.ordinal ?? null,
+                          preserveUndo: true,
+                          preserveSelection: true,
+                        });
+                        if (mergeInfo.droppedCount > 0) {
+                          toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+                        }
+                        if (mergeInfo.hasLocalDirty && !_isRegroupPending()) {
+                          await saveReviewsNow(true);
+                        }
+                      }
+                    }
+                    toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
+                  }
+                } catch {
+                  // ignore transient post-reconnect probe failure
+                }
+              }
             } catch (err) {
-              activeLlmCorrectJob = null;
-              llmCorrectBusy = false;
-              _syncLlmCorrectButton();
-              if (modalRefs && !modalRefs.closed) {
+              const owned = cleanupOwnedJob();
+              if (owned && modalRefs && !modalRefs.closed) {
                 progWrap?.classList.add("is-error");
                 if (msgEl) msgEl.textContent = `启动失败：${err.message}`;
                 restoreControls();
               }
               toast.error(`启动 LLM 字幕纠偏失败：${err.message}`);
+            } finally {
+              releaseActionLock();
             }
           },
         },
@@ -5439,11 +8076,13 @@ export function initReviewView(container, ctx) {
         });
       },
       onClose: () => {
+        untrackModal();
         if (modalRefs) {
           modalRefs.closed = true;
         }
       },
     });
+    if (modalHandle === null) untrackModal();
   }
 
   function _syncTrustMainButton() {
@@ -5453,8 +8092,9 @@ export function initReviewView(container, ctx) {
     const hasSpeakers = _batchSpeakers().length > 0;
     const isAllView = _isAllSpeakersView();
     const isRemainingSelected = hasSpeakers && _isRemainingSpeakerActive();
+    const activeSpkName = _activeSpeakerName();
     const isMinorSelected =
-      hasSpeakers && Boolean(state.activeSpeaker) && !isRemainingSelected && _isMinorSpeakerLabel(state.activeSpeaker);
+      hasSpeakers && Boolean(activeSpkName) && !isRemainingSelected && _isMinorSpeakerLabel(activeSpkName);
     btn.disabled = _isInteractionLocked() || !state.detail || regroupPending;
     btn.classList.toggle("is-needs-speaker", !regroupPending && (isMinorSelected || isRemainingSelected));
     btn.textContent = "一键信任主输出";
@@ -5466,8 +8106,8 @@ export function initReviewView(container, ctx) {
       btn.title = "「剩余未归属」为未归属单句，无法直接信任，请先归入具体人物或切回全部人物";
     } else if (isMinorSelected) {
       btn.title = "「_minor_speakers」为未归属散句，无法直接信任，请先归入具体人物或切回全部人物";
-    } else if (hasSpeakers && state.activeSpeaker) {
-      btn.title = `仅将「${state.activeSpeaker}」未标注的主输出片段一键标为目标（不影响其他人物）`;
+    } else if (hasSpeakers && activeSpkName) {
+      btn.title = `仅将「${activeSpkName}」未标注的主输出片段一键标为目标（不影响其他人物）`;
     } else {
       btn.title = "将未标注的主输出片段一键标为目标";
     }
@@ -5506,12 +8146,23 @@ export function initReviewView(container, ctx) {
         minorSkipped > 0
           ? `自动跳过 ${minorSkipped} 段 _minor_speakers 未归属散句，`
           : "自动跳过 _minor_speakers，";
-      const ok = await modal.confirm({
-        title: "按各自人物一键信任主输出",
-        message: `将按程序当前人物分类，把 ${spkCount} 位具体人物共 ${pending.length} 段未标注主输出标为「已确认人物」（${skipHint}随时可 Ctrl+Z 撤销）。继续？`,
-        confirmText: `确认归属 (${pending.length})`,
+      const modalBatch = state.currentBatch;
+      const modalDetailGen = state.detailReqSeq;
+      const untrackModal = _trackReviewModal(() => {
+        if (!modal.isLocked?.()) modal.close?.();
       });
-      if (!ok) return;
+      let ok = false;
+      try {
+        ok = await modal.confirm({
+          title: "按各自人物一键信任主输出",
+          message: `将按程序当前人物分类，把 ${spkCount} 位具体人物共 ${pending.length} 段未标注主输出标为「已确认人物」（${skipHint}随时可 Ctrl+Z 撤销）。继续？`,
+          confirmText: `确认归属 (${pending.length})`,
+        });
+      } finally {
+        untrackModal();
+      }
+      if (!ok || _isInteractionLocked() || !state.detail) return;
+      if (_isReviewModalStale(modalBatch, modalDetailGen)) return;
 
       _pushUndo(pending.map((s) => s.ordinal));
       for (const seg of pending) {
@@ -5523,10 +8174,14 @@ export function initReviewView(container, ctx) {
           label: "correct",
         };
       }
-      _markReviewDirty();
+      _markReviewDirty(pending.map((s) => s.ordinal));
       _rebuildFiltered(true);
       _renderDeck();
-      await saveReviewsNow(true);
+      const saved = await saveReviewsNow(true, { commitInline: true });
+      if (!saved) {
+        toast.warn("一键信任主输出尚未保存成功，已保留本地待保存修改，请重试保存", 5200);
+        return;
+      }
       toast.success(
         minorSkipped > 0
           ? `已按各自人物确认 ${spkCount} 位人物共 ${pending.length} 段主输出（跳过 ${minorSkipped} 段 _minor_speakers）`
@@ -5535,11 +8190,11 @@ export function initReviewView(container, ctx) {
       return;
     }
 
-    const targetSpeaker = state.activeSpeaker;
-    if (_isRemainingSpeakerActive(targetSpeaker)) {
+    if (_isRemainingSpeakerActive()) {
       toast.warn("「剩余未归属」为未归属单句，无法直接信任，请先归入具体人物或切回全部人物");
       return;
     }
+    const targetSpeaker = _activeSpeakerName();
     if (targetSpeaker && _isMinorSpeakerLabel(targetSpeaker)) {
       toast.warn("「_minor_speakers」为未归属散句，无法直接信任，请先归入具体人物或切回全部人物");
       return;
@@ -5554,14 +8209,25 @@ export function initReviewView(container, ctx) {
       toast.info(`${targetSpeaker ? `「${targetSpeaker}」` : "当前范围"}没有待标注的主输出片段`);
       return;
     }
-    const ok = await modal.confirm({
-      title: "一键信任主输出",
-      message: targetSpeaker
-        ? `将仅把「${targetSpeaker}」的 ${pending.length} 段未标注主输出全部标为「目标」（不影响其他人物），随时可 Ctrl+Z 撤销。继续？`
-        : `将把 ${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
-      confirmText: `标为目标 (${pending.length})`,
+    const modalBatch = state.currentBatch;
+    const modalDetailGen = state.detailReqSeq;
+    const untrackModal = _trackReviewModal(() => {
+      if (!modal.isLocked?.()) modal.close?.();
     });
-    if (!ok) return;
+    let ok = false;
+    try {
+      ok = await modal.confirm({
+        title: "一键信任主输出",
+        message: targetSpeaker
+          ? `将仅把「${targetSpeaker}」的 ${pending.length} 段未标注主输出全部标为「目标」（不影响其他人物），随时可 Ctrl+Z 撤销。继续？`
+          : `将把 ${pending.length} 段未标注的主输出全部标为「目标」，随时可 Ctrl+Z 撤销。继续？`,
+        confirmText: `标为目标 (${pending.length})`,
+      });
+    } finally {
+      untrackModal();
+    }
+    if (!ok || _isInteractionLocked() || !state.detail) return;
+    if (_isReviewModalStale(modalBatch, modalDetailGen)) return;
 
     _pushUndo(pending.map((s) => s.ordinal));
     for (const seg of pending) {
@@ -5573,10 +8239,14 @@ export function initReviewView(container, ctx) {
         label: "correct",
       };
     }
-    _markReviewDirty();
+    _markReviewDirty(pending.map((s) => s.ordinal));
     _rebuildFiltered(true);
     _renderDeck();
-    await saveReviewsNow(true);
+    const saved = await saveReviewsNow(true, { commitInline: true });
+    if (!saved) {
+      toast.warn("一键信任主输出尚未保存成功，已保留本地待保存修改，请重试保存", 5200);
+      return;
+    }
     toast.success(
       targetSpeaker
         ? `已将「${targetSpeaker}」的 ${pending.length} 段主输出标为「目标」`
@@ -5585,11 +8255,12 @@ export function initReviewView(container, ctx) {
   }
 
   async function renameActiveSpeaker() {
+    const curSpeakerName = _activeSpeakerName();
     if (
       !state.currentBatch ||
-      !state.activeSpeaker ||
+      !curSpeakerName ||
       _isRemainingSpeakerActive() ||
-      state.activeSpeaker === "_minor_speakers" ||
+      curSpeakerName === "_minor_speakers" ||
       _isInteractionLocked()
     ) {
       return;
@@ -5598,20 +8269,31 @@ export function initReviewView(container, ctx) {
       toast.warn(_structEditLockHint());
       return;
     }
-    const next = await modal.prompt({
-      title: "重命名人物",
-      label: `将「${state.activeSpeaker}」重命名为：`,
-      hint: "不可使用系统保留名或已存在的人物名（如需合并请使用「合并到…」）",
-      value: state.activeSpeaker,
-      confirmText: "重命名",
+    const modalBatch = state.currentBatch;
+    const modalDetailGen = state.detailReqSeq;
+    const untrackModal = _trackReviewModal(() => {
+      if (!modal.isLocked?.()) modal.close?.();
     });
-    if (!next || !next.trim() || next.trim() === state.activeSpeaker || _isInteractionLocked()) return;
+    let next = null;
+    try {
+      next = await modal.prompt({
+        title: "重命名人物",
+        label: `将「${curSpeakerName}」重命名为：`,
+        hint: "不可使用系统保留名或已存在的人物名（如需合并请使用「合并到…」）",
+        value: curSpeakerName,
+        confirmText: "重命名",
+      });
+    } finally {
+      untrackModal();
+    }
+    if (!next || !next.trim() || next.trim() === curSpeakerName || _isInteractionLocked()) return;
+    if (_isReviewModalStale(modalBatch, modalDetailGen)) return;
     if (!_isBatchStructureEditable()) {
       toast.warn(_structEditLockHint());
       return;
     }
-    const batchId = state.currentBatch;
-    const prevSpeaker = state.activeSpeaker;
+    const batchId = modalBatch;
+    const prevSpeaker = curSpeakerName;
     const prevOrd = _seg()?.ordinal ?? null;
     const prevSpeakers = new Set(
       (state.detail?.speakers || []).map((s) => String(s?.speaker_label || "").trim()).filter(Boolean)
@@ -5631,7 +8313,8 @@ export function initReviewView(container, ctx) {
         old_label: prevSpeaker,
         new_label: next.trim(),
       });
-      const nextSpeakers = (updated?.speakers || [])
+      const detailPayload = updated?.detail || updated;
+      const nextSpeakers = (detailPayload?.speakers || [])
         .map((s) => String(s?.speaker_label || "").trim())
         .filter(Boolean);
       const apiRenamed = String(updated?.renamed_to || "").trim();
@@ -5649,11 +8332,24 @@ export function initReviewView(container, ctx) {
       if (!resolvedName) {
         resolvedName = next.trim();
       }
-      state.activeSpeaker = resolvedName;
-      _applyBatchDetail(updated, { keepSpeaker: true, keepOrdinal: prevOrd, preserveUndo: true, requestSaveSeq });
-      const finalName = state.activeSpeaker || resolvedName;
+      const prevActiveSpeaker = state.activeSpeaker;
+      _setSpeakerFilter("speaker", resolvedName);
+      _applyBatchDetail(detailPayload, {
+        keepSpeaker: true,
+        keepOrdinal: prevOrd,
+        preserveUndo: true,
+        requestSaveSeq,
+        prevSpeaker: prevActiveSpeaker,
+      });
+      const finalName = _activeSpeakerName() || resolvedName;
       if (finalName !== prevSpeaker) {
-        _pushBatchEditUndo({ label: "重命名人物", prevOrdinal: prevOrd, prevSpeaker });
+        _pushBatchEditUndo({
+          label: "重命名人物",
+          opId: updated?.op_id ?? updated?.undo_op_id ?? null,
+          syncDetail: detailPayload,
+          prevOrdinal: prevOrd,
+          prevSpeaker,
+        });
         toast.success(`人物已重命名为「${finalName}」`);
       } else {
         toast.info(`人物名仍为「${finalName}」，未发生变更`);
@@ -5667,7 +8363,8 @@ export function initReviewView(container, ctx) {
   }
 
   async function mergeActiveSpeaker() {
-    if (!state.currentBatch || !state.activeSpeaker || _isRemainingSpeakerActive() || !state.detail || _isInteractionLocked()) {
+    const curSpeakerName = _activeSpeakerName();
+    if (!state.currentBatch || !curSpeakerName || _isRemainingSpeakerActive() || !state.detail || _isInteractionLocked()) {
       return;
     }
     if (!_isBatchStructureEditable()) {
@@ -5676,15 +8373,22 @@ export function initReviewView(container, ctx) {
     }
     const others = (state.detail.speakers || [])
       .map((s) => s.speaker_label)
-      .filter((lbl) => lbl && lbl !== state.activeSpeaker);
+      .filter((lbl) => lbl && lbl !== curSpeakerName);
     if (!others.length) {
       toast.info("当前批次没有其他可合并的目标人物");
       return;
     }
-    modal.open({
-      title: `合并人物「${state.activeSpeaker}」`,
+    const modalBatch = state.currentBatch;
+    const modalDetailGen = state.detailReqSeq;
+    let modalHandle = null;
+    const untrackModal = _trackReviewModal(() => {
+      if (modalHandle?.close) modalHandle.close();
+      else if (!modal.isLocked?.()) modal.close?.();
+    });
+    modalHandle = modal.open({
+      title: `合并人物「${curSpeakerName}」`,
       bodyHtml: `
-        <div class="muted" style="font-size:12px;">将「${escapeHtml(state.activeSpeaker)}」的全部切片与标注并入目标人物：</div>
+        <div class="muted" style="font-size:12px;">将「${escapeHtml(curSpeakerName)}」的全部切片与标注并入目标人物：</div>
         <select class="select" id="spk-merge-target">
           ${others.map((lbl) => `<option value="${escapeHtml(lbl)}">${escapeHtml(lbl)}</option>`).join("")}
         </select>
@@ -5696,13 +8400,14 @@ export function initReviewView(container, ctx) {
           className: "btn-primary",
           onClick: async ({ body, close }) => {
             if (_isInteractionLocked()) return;
+            if (_isReviewModalStale(modalBatch, modalDetailGen, close)) return;
             if (!_isBatchStructureEditable()) {
               toast.warn(_structEditLockHint());
               return;
             }
-            const batchId = state.currentBatch;
+            const batchId = modalBatch;
             const target = body.querySelector("#spk-merge-target").value;
-            const prevSpeaker = state.activeSpeaker;
+            const prevSpeaker = curSpeakerName;
             const prevOrd = _seg()?.ordinal ?? null;
             close();
             deck.cancelDrag?.();
@@ -5720,9 +8425,23 @@ export function initReviewView(container, ctx) {
                 source_label: prevSpeaker,
                 target_label: target,
               });
-              state.activeSpeaker = target;
-              _applyBatchDetail(updated, { keepSpeaker: true, keepOrdinal: prevOrd, preserveUndo: true, requestSaveSeq });
-              _pushBatchEditUndo({ label: "合并人物", prevOrdinal: prevOrd, prevSpeaker });
+              const detailPayload = updated?.detail || updated;
+              const prevActiveSpeaker = state.activeSpeaker;
+              _setSpeakerFilter("speaker", target);
+              _applyBatchDetail(detailPayload, {
+                keepSpeaker: true,
+                keepOrdinal: prevOrd,
+                preserveUndo: true,
+                requestSaveSeq,
+                prevSpeaker: prevActiveSpeaker,
+              });
+              _pushBatchEditUndo({
+                label: "合并人物",
+                opId: updated?.op_id ?? updated?.undo_op_id ?? null,
+                syncDetail: detailPayload,
+                prevOrdinal: prevOrd,
+                prevSpeaker,
+              });
               toast.success(`已合并至「${target}」`);
             } catch (err) {
               toast.error(`合并失败：${err.message}`);
@@ -5733,7 +8452,9 @@ export function initReviewView(container, ctx) {
           },
         },
       ],
+      onClose: () => untrackModal(),
     });
+    if (modalHandle === null) untrackModal();
   }
 
   function exitSeedMode() {
@@ -5770,7 +8491,7 @@ export function initReviewView(container, ctx) {
           toast.warn("当前批次没有可导出种子的有效人物");
           return;
         }
-        state.activeSpeaker = firstValid.speaker_label;
+        _setSpeakerFilter("speaker", firstValid.speaker_label);
         _clearMultiSelection({ render: false });
         _syncExportSpeakerState();
       }
@@ -5835,6 +8556,7 @@ export function initReviewView(container, ctx) {
         kind: "seeds",
         prevIsSeed: { [ordKey]: prevIsSeed },
         prevOverrides: { [ordKey]: prevOverride },
+        audioIdentities: { [ordKey]: _segAudioIdentity(seg) },
         segIndex: state.currentSegIndex,
       };
       state.undoStack.push(pushedUndo);
@@ -5883,81 +8605,111 @@ export function initReviewView(container, ctx) {
     _updateSeedStats();
   }
 
-  function resetScopedSeedsToAuto() {
+  async function resetScopedSeedsToAuto() {
     if (!state.currentBatch || !state.detail || _isInteractionLocked()) return;
     if (_isRegroupPending()) {
       toast.warn(REGROUP_PENDING_HINT);
       return;
     }
-    const scoped = _scopedSegments();
-    if (!scoped.length) return;
-    const prevIsSeed = {};
-    const prevOverrides = {};
-    const baselineSnapshots = {};
-    const nextStates = {};
-    const segByOrd = new Map();
-    let hasDiff = false;
-    for (const seg of scoped) {
-      const ordKey = String(seg.ordinal);
-      segByOrd.set(Number(seg.ordinal), seg);
-      const hadOverride = Object.prototype.hasOwnProperty.call(state.seedOverrides, ordKey);
-      const curIsSeed = Boolean(seg.is_seed);
-      const autoIsSeed = Boolean(seg.seed_auto);
-      prevIsSeed[ordKey] = curIsSeed;
-      prevOverrides[ordKey] = hadOverride ? state.seedOverrides[ordKey] : curIsSeed !== autoIsSeed ? curIsSeed : null;
-      baselineSnapshots[ordKey] = {
-        isSeed: curIsSeed,
-        hadOverride,
-        override: hadOverride ? Boolean(state.seedOverrides[ordKey]) : undefined,
-      };
-      nextStates[ordKey] = {
-        isSeed: autoIsSeed,
-        hadOverride: false,
-        override: undefined,
-      };
-      if (hadOverride || curIsSeed !== autoIsSeed) {
-        hasDiff = true;
-      }
-    }
-    let pushedUndo = null;
-    if (hasDiff) {
-      pushedUndo = {
-        kind: "seeds",
-        prevIsSeed,
-        prevOverrides,
-        segIndex: state.currentSegIndex,
-      };
-      state.undoStack.push(pushedUndo);
-      if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
-      _syncUndoButton();
-    }
-    const overrides = {};
-    for (const seg of scoped) {
-      const ordKey = String(seg.ordinal);
-      seg.is_seed = Boolean(seg.seed_auto);
-      delete state.seedOverrides[ordKey];
-      overrides[ordKey] = null;
-    }
-    _rebuildFiltered(true);
-    _syncSelectionToFiltered({ autoPlay: false });
-    _updateSeedStats();
-
     const batchName = state.currentBatch;
-    _enqueueSeedSave({
-      batchName,
-      overrides,
-      nextStates,
-      baselineSnapshots,
-      segByOrd,
-      errorPrefix: "恢复推荐种子失败",
-      onRollbackUndo: () => {
-        if (pushedUndo && state.undoStack[state.undoStack.length - 1] === pushedUndo) {
-          state.undoStack.pop();
+    const releaseActionLock = _acquireActionLock();
+    try {
+      const saved = await flushPendingSave();
+      if (!saved) {
+        toast.error("当前标注尚未保存成功，已取消恢复推荐种子，请先重试保存");
+        return;
+      }
+      const seedsSaved = await flushSeedSaves();
+      if (!seedsSaved) {
+        toast.error("选种状态保存存在失败，已取消恢复推荐种子，请重试");
+        return;
+      }
+      if (state.currentBatch !== batchName || !state.detail) return;
+      if (_isRegroupPending()) {
+        toast.warn(REGROUP_PENDING_HINT);
+        return;
+      }
+      const scoped = _scopedSegments();
+      if (!scoped.length) return;
+      const prevIsSeed = {};
+      const prevOverrides = {};
+      const audioIdentities = {};
+      const baselineSnapshots = {};
+      const nextStates = {};
+      const segByOrd = new Map();
+      let hasDiff = false;
+      for (const seg of scoped) {
+        const ordKey = String(seg.ordinal);
+        segByOrd.set(Number(seg.ordinal), seg);
+        audioIdentities[ordKey] = _segAudioIdentity(seg);
+        const hadOverride = Object.prototype.hasOwnProperty.call(state.seedOverrides, ordKey);
+        const curIsSeed = Boolean(seg.is_seed);
+        const autoIsSeed = Boolean(seg.seed_auto);
+        prevIsSeed[ordKey] = curIsSeed;
+        prevOverrides[ordKey] = hadOverride ? state.seedOverrides[ordKey] : curIsSeed !== autoIsSeed ? curIsSeed : null;
+        baselineSnapshots[ordKey] = {
+          isSeed: curIsSeed,
+          hadOverride,
+          override: hadOverride ? Boolean(state.seedOverrides[ordKey]) : undefined,
+        };
+        nextStates[ordKey] = {
+          isSeed: autoIsSeed,
+          hadOverride: false,
+          override: undefined,
+        };
+        if (hadOverride || curIsSeed !== autoIsSeed) {
+          hasDiff = true;
         }
-      },
-    });
+      }
+      let pushedUndo = null;
+      if (hasDiff) {
+        pushedUndo = {
+          kind: "seeds",
+          prevIsSeed,
+          prevOverrides,
+          audioIdentities,
+          segIndex: state.currentSegIndex,
+        };
+        state.undoStack.push(pushedUndo);
+        if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
+        _syncUndoButton();
+      }
+      const overrides = {};
+      for (const seg of scoped) {
+        const ordKey = String(seg.ordinal);
+        seg.is_seed = Boolean(seg.seed_auto);
+        delete state.seedOverrides[ordKey];
+        overrides[ordKey] = null;
+      }
+      _rebuildFiltered(true);
+      _syncSelectionToFiltered({ autoPlay: false });
+      _updateSeedStats();
 
-    toast.info("已恢复推荐种子");
+      const ok = await _enqueueSeedSave({
+        batchName,
+        overrides,
+        nextStates,
+        baselineSnapshots,
+        segByOrd,
+        errorPrefix: "恢复推荐种子失败",
+        onRollbackUndo: () => {
+          if (pushedUndo && state.undoStack[state.undoStack.length - 1] === pushedUndo) {
+            state.undoStack.pop();
+          }
+        },
+      });
+      if (!ok) {
+        if (pendingSeedSaves === 0) seedQueueHadFailure = false;
+        return;
+      }
+      if (state.currentBatch !== batchName || !state.detail) return;
+      _rebuildFiltered(true);
+      _syncSelectionToFiltered({ autoPlay: false });
+      _updateSeedStats();
+      toast.info("已恢复推荐种子");
+    } finally {
+      releaseActionLock();
+    }
   }
 
   async function exportSelectedSeeds() {
@@ -5967,16 +8719,28 @@ export function initReviewView(container, ctx) {
       return;
     }
 
-    const batchName = state.currentBatch;
-    const speakerLabel = _isRemainingSpeakerActive() ? "" : state.activeSpeaker || "";
+    if (_isRemainingSpeakerActive()) {
+      return;
+    }
+
+    // Capture immutable context snapshot & acquire lock BEFORE the first await
+    const activeSpeaker = _activeSpeakerName();
+    const speakerLabel = activeSpeaker;
     const nameInput = container.querySelector("#seed-exp-name");
     const speakerName =
       nameInput?.value.trim() ||
-      (!_isNonSeedableSpeaker(state.activeSpeaker) ? state.activeSpeaker : "") ||
+      (!_isNonSeedableSpeaker(state.activeSpeaker) ? activeSpeaker : "") ||
       "target";
+    const seedSnap = Object.freeze({
+      batchId: state.currentBatch,
+      activeSpeaker,
+      speakerLabel,
+      speakerName,
+    });
 
     const btn = container.querySelector("#seed-run-export-btn");
     state.seedExportBusy = true;
+    _syncSegmentOpButtons();
     if (btn) {
       btn.disabled = true;
       btn.textContent = "导出中…";
@@ -5991,8 +8755,11 @@ export function initReviewView(container, ctx) {
         toast.error("选种状态保存存在失败，已取消导出种子，请确认选中项后重试");
         return;
       }
+      if (state.currentBatch !== seedSnap.batchId || !state.detail) {
+        return;
+      }
       const ordinals = _scopedSegments()
-        .filter((s) => s.is_seed === true)
+        .filter(_isEffectiveSeed)
         .map((s) => Number(s.ordinal))
         .filter(Number.isFinite)
         .sort((a, b) => a - b);
@@ -6000,11 +8767,38 @@ export function initReviewView(container, ctx) {
         toast.warn("请至少保留或选择 1 句种子音频");
         return;
       }
-      const res = await api.post(`/api/batches/${encodeURIComponent(batchName)}/speakers/export-seeds`, {
-        speaker_label: speakerLabel,
-        speaker_name: speakerName,
+      const res = await api.post(`/api/batches/${encodeURIComponent(seedSnap.batchId)}/speakers/export-seeds`, {
+        speaker_label: seedSnap.speakerLabel,
+        speaker_name: seedSnap.speakerName,
         ordinals,
       });
+      if (state.currentBatch === seedSnap.batchId && res && typeof res === "object") {
+        if (Object.prototype.hasOwnProperty.call(res, "review_revision")) {
+          const nextRev = _normalizeReviewRevision(res.review_revision);
+          if (nextRev !== null) {
+            state.reviewRevision = nextRev;
+          }
+        }
+        if (res.seed_overrides && typeof res.seed_overrides === "object" && !Array.isArray(res.seed_overrides)) {
+          const serverOverrides = JSON.parse(JSON.stringify(res.seed_overrides));
+          if (state.detail) {
+            state.detail.seed_overrides = JSON.parse(JSON.stringify(serverOverrides));
+          }
+          if (pendingSeedSaves === 0 && seedOpTokens.size === 0) {
+            state.seedOverrides = serverOverrides;
+          } else {
+            const mergedOverrides = { ...serverOverrides };
+            for (const ordKey of seedOpTokens.keys()) {
+              if (Object.prototype.hasOwnProperty.call(state.seedOverrides, ordKey)) {
+                mergedOverrides[ordKey] = state.seedOverrides[ordKey];
+              } else {
+                delete mergedOverrides[ordKey];
+              }
+            }
+            state.seedOverrides = mergedOverrides;
+          }
+        }
+      }
       const count = res?.count || res?.paths?.length || ordinals.length;
       toast.success(`已导出 ${count} 句参考种子至 ${res?.output_dir || ""}`);
       if (res?.output_dir) {
@@ -6015,14 +8809,37 @@ export function initReviewView(container, ctx) {
     } finally {
       state.seedExportBusy = false;
       if (btn) {
-        btn.disabled = false;
         btn.textContent = "导出种子";
       }
+      _syncSegmentOpButtons();
     }
   }
 
+  function _hasPendingAutoEditSttForExport(speakerFilter = "", batchName = state.currentBatch) {
+    const segs = Array.isArray(state.detail?.segments) ? state.detail.segments : [];
+    const targetSpeaker = String(speakerFilter || "").trim();
+    for (const seg of segs) {
+      if (!seg) continue;
+      if (targetSpeaker && String(seg.speaker_label || "").trim() !== targetSpeaker) continue;
+      const rev = _rev(seg);
+      if (rev?.label !== "correct" && rev?.label !== "partial") continue;
+      if (seg.stt_pending) return true;
+      const segKey = _segSttKey(seg, batchName);
+      if (
+        segKey &&
+        (state.autoSttTimers.has(segKey) ||
+          state.autoSttPending.has(segKey) ||
+          state.pendingAutoSttJobs.has(segKey) ||
+          state.sttStartPending.has(segKey))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function runExportDataset() {
-    if (!state.currentBatch || state.exportBusy) return;
+    if (!state.currentBatch || state.exportBusy || _isInteractionLocked()) return;
     if (_isRegroupPending()) {
       toast.warn(REGROUP_PENDING_HINT);
       return;
@@ -6037,72 +8854,100 @@ export function initReviewView(container, ctx) {
       );
       return;
     }
-    const saved = await saveReviewsNow(true);
-    if (!saved) return;
 
-    const outputMode = container.querySelector("#exp-mode").value;
-    const speakerName = container.querySelector("#exp-speaker").value.trim() || "target";
-    const language = container.querySelector("#exp-lang").value;
-    const exportFormat = container.querySelector("#exp-format").value;
-    const quality = container.querySelector("#exp-quality").value;
-    const conditionDuration = container.querySelector("#exp-cond-dur").checked;
-    const gptList = container.querySelector("#exp-gpt-list").checked;
+    // Acquire lock & capture immutable context snapshot BEFORE the first await
+    const activeSpeaker = _activeSpeakerName();
+    const onlyActiveSpk = Boolean(activeSpeaker && container.querySelector("#exp-only-spk")?.checked);
     const expVideoChk = container.querySelector("#exp-video-clips");
-    const exportVideoClips = Boolean(expVideoChk && !expVideoChk.disabled && expVideoChk.checked);
-    const onlyActiveSpk = Boolean(state.activeSpeaker && container.querySelector("#exp-only-spk").checked);
-    const fadeMs = Number(container.querySelector("#exp-fade-ms").value);
-    const padMs = Number(container.querySelector("#exp-pad-ms").value);
-
-    let destination = null;
-    try {
-      if (outputMode === "folder") {
-        destination = await api.post("/api/dialog/pick-folder", {
-          title: "选择数据集导出目标文件夹",
-          initial_dir: state.detail?.path || "",
-        });
-      } else {
-        const suffix = onlyActiveSpk ? `_${state.activeSpeaker}` : "";
-        destination = await api.post("/api/dialog/save-file", {
-          kind: "zip",
-          title: "导出复核数据集 ZIP",
-          default_ext: ".zip",
-          initial_file: `${state.currentBatch}${suffix}_reviewed.zip`,
-        });
-      }
-    } catch (err) {
-      toast.error(err.message);
-      return;
-    }
-    if (!destination) return;
+    const exportSnap = Object.freeze({
+      batchId: state.currentBatch,
+      batchPath: state.detail?.path || "",
+      activeSpeaker,
+      exportOnlyCurrentSpeaker: onlyActiveSpk,
+      speakerFilter: onlyActiveSpk ? activeSpeaker : "",
+      outputMode: container.querySelector("#exp-mode").value,
+      speakerName:
+        container.querySelector("#exp-speaker").value.trim() ||
+        String(state.detail?.default_speaker_name || "").trim() ||
+        "target",
+      language: container.querySelector("#exp-lang").value || "auto",
+      exportFormat: container.querySelector("#exp-format").value,
+      quality: container.querySelector("#exp-quality").value,
+      conditionDuration: Boolean(container.querySelector("#exp-cond-dur").checked),
+      gptList: Boolean(container.querySelector("#exp-gpt-list").checked),
+      exportVideoClips: Boolean(expVideoChk && !expVideoChk.disabled && expVideoChk.checked),
+      fadeMs: Number(container.querySelector("#exp-fade-ms").value),
+      padMs: Number(container.querySelector("#exp-pad-ms").value),
+    });
 
     state.exportBusy = true;
-    _setExportProgress(true, 0.05, "正在导出数据集…");
+    _syncSegmentOpButtons();
+    let started = false;
     try {
-      await api.post(`/api/batches/${encodeURIComponent(state.currentBatch)}/export`, {
+      const saved = await flushPendingSave();
+      if (!saved) return;
+
+      if (
+        exportSnap.exportFormat !== "rvc" &&
+        _hasPendingAutoEditSttForExport(exportSnap.speakerFilter, exportSnap.batchId)
+      ) {
+        toast.warn("仍有已调边界/混入的片段正在自动识别新台词，请稍候识别完成后再导出");
+        return;
+      }
+
+      let destination = null;
+      try {
+        if (exportSnap.outputMode === "folder") {
+          destination = await api.post("/api/dialog/pick-folder", {
+            title: "选择数据集导出目标文件夹",
+            initial_dir: exportSnap.batchPath,
+          });
+        } else {
+          const suffix = exportSnap.speakerFilter ? `_${exportSnap.speakerFilter}` : "";
+          destination = await api.post("/api/dialog/save-file", {
+            kind: "zip",
+            title: "导出复核数据集 ZIP",
+            default_ext: ".zip",
+            initial_file: `${exportSnap.batchId}${suffix}_reviewed.zip`,
+          });
+        }
+      } catch (err) {
+        toast.error(err.message);
+        return;
+      }
+      if (!destination) return;
+
+      _setExportProgress(true, 0.05, "正在导出数据集…");
+      await api.post(`/api/batches/${encodeURIComponent(exportSnap.batchId)}/export`, {
         destination,
-        speaker: speakerName,
-        language,
-        quality,
-        export_format: exportFormat,
-        output_mode: outputMode,
-        condition_duration: conditionDuration,
-        gpt_list: gptList,
-        export_video_clips: exportVideoClips,
-        fade_ms: fadeMs,
-        pad_ms: padMs,
-        ...(onlyActiveSpk ? { speaker_label_filter: state.activeSpeaker } : {}),
+        speaker: exportSnap.speakerName,
+        language: exportSnap.language,
+        quality: exportSnap.quality,
+        export_format: exportSnap.exportFormat,
+        output_mode: exportSnap.outputMode,
+        condition_duration: exportSnap.conditionDuration,
+        gpt_list: exportSnap.gptList,
+        export_video_clips: exportSnap.exportVideoClips,
+        fade_ms: exportSnap.fadeMs,
+        pad_ms: exportSnap.padMs,
+        ...(exportSnap.speakerFilter ? { speaker_label_filter: exportSnap.speakerFilter } : {}),
       });
+      started = true;
     } catch (err) {
-      state.exportBusy = false;
-      _setExportProgress(false, 0, "");
       toast.error(`启动导出失败：${err.message}`);
+    } finally {
+      if (!started) {
+        state.exportBusy = false;
+        _setExportProgress(false, 0, "");
+        _syncSegmentOpButtons();
+      }
     }
   }
 
   function _setExportProgress(visible, progress, msg) {
     const strip = container.querySelector("#exp-progress-strip");
     strip.classList.toggle("is-hidden", !visible);
-    container.querySelector("#exp-run-btn").disabled = visible || _isRegroupPending();
+    container.querySelector("#exp-run-btn").disabled = visible || _isInteractionLocked() || _isRegroupPending();
     if (visible) {
       container.querySelector("#exp-progress-fill").style.width = `${Math.max(4, Math.min(100, Math.round((progress || 0) * 100)))}%`;
       container.querySelector("#exp-progress-msg").textContent = msg || "处理中…";
@@ -6110,6 +8955,17 @@ export function initReviewView(container, ctx) {
   }
 
   function _resolveMergeBatchMeta(b) {
+    if (b?.regroup_pending === true) {
+      return {
+        checked: false,
+        disabled: true,
+        estCount: 0,
+        trustFallback: false,
+        statusCls: "is-empty",
+        statusText: "待人物重整",
+        statusTitle: REGROUP_PENDING_HINT,
+      };
+    }
     const accepted = Math.max(0, Number(b.accepted_count ?? 0) || 0);
     const hasReview = Boolean(b.has_review);
     const expReviewed =
@@ -6348,20 +9204,44 @@ export function initReviewView(container, ctx) {
     const chevronSvg = `<svg class="merge-folder-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.2 2.4L7.8 6L4.2 9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const folderSvg = `<svg class="merge-folder-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 4.2C1.8 3.4 2.45 2.75 3.25 2.75H6.1L7.45 4.25H12.75C13.55 4.25 14.2 4.9 14.2 5.7V11.8C14.2 12.6 13.55 13.25 12.75 13.25H3.25C2.45 13.25 1.8 12.6 1.8 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
 
+    const regroupPending = b?.regroup_pending === true;
     if (b.has_speaker_tree) {
       const modeTag = BATCH_MODE_LABELS[b.mode] || "多角色";
-      if (!rawSpeakers.length) {
+      if (regroupPending || !rawSpeakers.length) {
+        const badgeText = regroupPending ? "待人物重整" : "无可用人物";
+        const titleAttr = regroupPending ? ` title="${escapeHtml(REGROUP_PENDING_HINT)}"` : "";
+        const disabledChildrenHtml =
+          regroupPending && rawSpeakers.length
+            ? `<div class="merge-folder-children" role="group" aria-label="${escapeHtml(batchName)} 说话人列表">${rawSpeakers
+                .map((s) => {
+                  const spkLabel = String(s.speaker_label || "");
+                  const spkHay = _buildSpeakerSearchHaystack(s);
+                  const isMinor = _isMinorSpeakerLabel(spkLabel, s.kind || "");
+                  return `
+                    <label class="merge-speaker-item check-label is-disabled" data-search-speaker="${escapeHtml(spkHay)}"${titleAttr}>
+                      <span class="merge-item-main">
+                        <input type="checkbox" data-merge-kind="speaker" data-batch="${escapeHtml(batchName)}" data-speaker="${escapeHtml(spkLabel)}" data-batch-mode="${escapeHtml(b.mode || "")}" data-est-count="0" data-trust-fallback="0" disabled />
+                        <span class="merge-speaker-name truncate" title="${escapeHtml(spkLabel)}">${escapeHtml(spkLabel)}</span>
+                        ${isMinor ? `<span class="merge-minor-tag">零散</span>` : ""}
+                      </span>
+                      <span class="merge-meta-badge mono is-empty"${titleAttr}>待人物重整</span>
+                    </label>
+                  `;
+                })
+                .join("")}</div>`
+            : "";
         return `
-          <div class="merge-folder-group is-empty" data-folder-batch="${escapeHtml(batchName)}" data-search-batch="${escapeHtml(batchHay)}">
-            <button class="merge-folder-toggle" type="button" aria-expanded="false" disabled>
+          <div class="merge-folder-group is-empty${regroupPending ? " is-disabled" : ""}" data-folder-batch="${escapeHtml(batchName)}" data-search-batch="${escapeHtml(batchHay)}"${regroupPending ? ' data-regroup-pending="1"' : ""}${titleAttr}>
+            <button class="merge-folder-toggle" type="button" aria-expanded="false" disabled${titleAttr}>
               <span class="merge-folder-head-main">
                 ${chevronSvg}
                 ${folderSvg}
                 <span class="merge-folder-name mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
-                <span class="merge-mode-badge is-folder">${escapeHtml(modeTag)} · 0人</span>
+                <span class="merge-mode-badge is-folder">${escapeHtml(modeTag)} · ${rawSpeakers.length}人</span>
               </span>
-              <span class="merge-meta-badge mono is-empty">无可用人物</span>
+              <span class="merge-meta-badge mono is-empty"${titleAttr}>${escapeHtml(badgeText)}</span>
             </button>
+            ${disabledChildrenHtml}
           </div>
         `;
       }
@@ -6473,8 +9353,8 @@ export function initReviewView(container, ctx) {
   }
 
   async function openCorpusMergeModal() {
-    if (mergeModalOpening) return;
-    mergeModalOpening = true;
+    if (_isInteractionLocked()) return;
+    const releaseActionLock = _acquireActionLock();
     let batches = state.batches;
     try {
       if (!(await flushPendingSave())) {
@@ -6488,12 +9368,15 @@ export function initReviewView(container, ctx) {
         // use cached
       }
     } finally {
-      mergeModalOpening = false;
+      releaseActionLock();
     }
     if (!batches.length) {
       toast.info("当前没有可合并的批次");
       return;
     }
+    const regroupPendingBatches = new Set(
+      batches.filter((b) => b && b.regroup_pending === true).map((b) => String(b.name || ""))
+    );
 
     let onlySelected = false;
     let currentRawQuery = "";
@@ -6787,7 +9670,7 @@ export function initReviewView(container, ctx) {
         <div class="param-grid">
           <div class="param-control">
             <div class="param-control-head"><span>说话人名称</span></div>
-            <input class="input input-sm" id="cm-speaker" value="${escapeHtml(container.querySelector("#exp-speaker").value || "target")}" />
+            <input class="input input-sm" id="cm-speaker" value="${escapeHtml(container.querySelector("#exp-speaker").value.trim() || String(state.detail?.default_speaker_name || "").trim() || "target")}" />
           </div>
           <div class="param-control">
             <div class="param-control-head"><span>默认语种</span></div>
@@ -6940,8 +9823,8 @@ export function initReviewView(container, ctx) {
           label: "选择导出路径并合并",
           className: "btn-primary",
           onClick: async ({ body, close }) => {
-            if (mergeSubmitting || state.exportBusy) {
-              toast.warn("当前已有导出或合并任务正在进行中");
+            if (mergeSubmitting || state.exportBusy || _isInteractionLocked()) {
+              toast.warn("当前已有导出、合并或编辑任务正在进行中");
               return;
             }
             const listEl = body.querySelector("#cm-batch-list");
@@ -6950,14 +9833,24 @@ export function initReviewView(container, ctx) {
               toast.warn("请至少勾选一个单角色批次，或展开无参考/多角色批次选择具体说话人");
               return;
             }
-            const outputMode = body.querySelector("#cm-mode").value;
-            const speaker = body.querySelector("#cm-speaker").value.trim() || "target";
-            const language = body.querySelector("#cm-lang").value;
-            const exportFormat = body.querySelector("#cm-format").value;
-            const targetLufs = Number(body.querySelector("#cm-lufs").value || -23.0);
-            const minQuality = body.querySelector("#cm-quality").value || null;
-            const fadeMs = Number(body.querySelector("#cm-fade-ms").value);
-            const padMs = Number(body.querySelector("#cm-pad-ms").value);
+            if (sel.entries.some((entry) => regroupPendingBatches.has(String(entry.batch || "")))) {
+              toast.warn("所选批次中包含待人物重整的批次，请先完成全集人物重整后再合并");
+              return;
+            }
+            const mergeSnap = Object.freeze({
+              entries: JSON.parse(JSON.stringify(sel.entries)),
+              singleCount: sel.singleCount,
+              speakerCount: sel.speakerCount,
+              totalSources: sel.totalSources,
+              outputMode: body.querySelector("#cm-mode").value,
+              speaker: body.querySelector("#cm-speaker").value.trim() || "target",
+              language: body.querySelector("#cm-lang").value,
+              exportFormat: body.querySelector("#cm-format").value,
+              targetLufs: Number(body.querySelector("#cm-lufs").value || -23.0),
+              minQuality: body.querySelector("#cm-quality").value || null,
+              fadeMs: Number(body.querySelector("#cm-fade-ms").value),
+              padMs: Number(body.querySelector("#cm-pad-ms").value),
+            });
 
             mergeSubmitting = true;
             let dest = null;
@@ -6968,13 +9861,13 @@ export function initReviewView(container, ctx) {
               }
               try {
                 dest =
-                  outputMode === "folder"
+                  mergeSnap.outputMode === "folder"
                     ? await api.post("/api/dialog/pick-folder", { title: "选择合并数据集导出文件夹" })
                     : await api.post("/api/dialog/save-file", {
                         kind: "zip",
                         title: "保存合并数据集 ZIP",
                         default_ext: ".zip",
-                        initial_file: `${speaker}_merged_corpus.zip`,
+                        initial_file: `${mergeSnap.speaker}_merged_corpus.zip`,
                       });
               } catch (err) {
                 toast.error(err.message);
@@ -6985,36 +9878,42 @@ export function initReviewView(container, ctx) {
                 toast.error("当前批次标注尚未保存成功，已取消合并导出，请先重试保存", 5200);
                 return;
               }
+              if (state.exportBusy || _isInteractionLocked()) {
+                toast.warn("当前已有导出、合并或编辑任务正在进行中");
+                return;
+              }
             } finally {
               mergeSubmitting = false;
             }
             close();
 
             state.exportBusy = true;
+            _syncSegmentOpButtons();
             const progressMsg =
-              sel.speakerCount === 0
-                ? `正在合并 ${sel.singleCount} 个批次…`
-                : `正在合并 ${sel.totalSources} 项来源…`;
+              mergeSnap.speakerCount === 0
+                ? `正在合并 ${mergeSnap.singleCount} 个批次…`
+                : `正在合并 ${mergeSnap.totalSources} 项来源…`;
             _setExportProgress(true, 0.05, progressMsg);
             try {
               await api.post("/api/corpus/merge", {
-                batches: sel.entries,
+                batches: mergeSnap.entries,
                 destination: dest,
                 options: {
-                  speaker,
-                  language,
-                  target_lufs: targetLufs,
+                  speaker: mergeSnap.speaker,
+                  language: mergeSnap.language,
+                  target_lufs: mergeSnap.targetLufs,
                   true_peak: -1.0,
-                  min_quality_grade: minQuality,
-                  export_format: exportFormat,
-                  output_mode: outputMode,
-                  fade_ms: fadeMs,
-                  pad_ms: padMs,
+                  min_quality_grade: mergeSnap.minQuality,
+                  export_format: mergeSnap.exportFormat,
+                  output_mode: mergeSnap.outputMode,
+                  fade_ms: mergeSnap.fadeMs,
+                  pad_ms: mergeSnap.padMs,
                 },
               });
             } catch (err) {
               state.exportBusy = false;
               _setExportProgress(false, 0, "");
+              _syncSegmentOpButtons();
               toast.error(`启动合并失败：${err.message}`);
             }
           },
@@ -7037,7 +9936,7 @@ export function initReviewView(container, ctx) {
     const effEnd = deck.duration > 0 ? deck.effectiveEnd() : coreDur + Number(deck.rightDelta || 0);
 
     if (!Number.isFinite(splitTime) || splitTime <= effStart + 0.15 || splitTime >= effEnd - 0.15) {
-      toast.warn("请先在波形上单击定位切分点（距左右边界至少 0.15 秒）");
+      toast.warn("请先在波形上左键定位时间指示器，再按鼠标中键切分（距左右边界至少 0.15 秒）");
       return;
     }
 
@@ -7074,7 +9973,13 @@ export function initReviewView(container, ctx) {
       if (res?.detail) {
         _applyBatchDetail(res.detail, { keepSpeaker: true, keepOrdinal: keepOrd, preserveUndo: true, requestSaveSeq });
       }
-      _pushBatchEditUndo({ label: "切分片段", prevOrdinal: opSnap.prevOrd, prevSpeaker: opSnap.prevSpeaker });
+      _pushBatchEditUndo({
+        label: "切分片段",
+        opId: res?.op_id ?? res?.undo_op_id ?? null,
+        syncDetail: res?.detail || null,
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+      });
       const sttHint = Number(res?.stt_queued || 0) > 0 ? "，后台正在静默识别台词…" : "";
       if (created.length >= 2) {
         toast.success(`已切分为 #${_padOrd(created[0])} 与 #${_padOrd(created[1])}${sttHint}`, 4200);
@@ -7103,6 +10008,11 @@ export function initReviewView(container, ctx) {
     }
     const ordinals = [...ordinalSet].filter(Number.isFinite).sort((a, b) => a - b);
     if (ordinals.length < 2) return;
+    const mergeConflict = _selectedSegmentsSpeakerConflict();
+    if (mergeConflict) {
+      toast.warn(mergeConflict);
+      return;
+    }
 
     const opSnap = {
       batchId: state.currentBatch,
@@ -7122,6 +10032,17 @@ export function initReviewView(container, ctx) {
         toast.error("选种状态保存存在失败，已取消合并片段，请确认后重试");
         return;
       }
+      const liveSegs = state.detail?.segments || [];
+      const liveIndices = [];
+      for (const ord of opSnap.ordinals) {
+        const idx = liveSegs.findIndex((s) => Number(s?.ordinal) === Number(ord));
+        if (idx >= 0) liveIndices.push(idx);
+      }
+      const liveConflict = _selectedSegmentsSpeakerConflict(liveIndices);
+      if (liveConflict) {
+        toast.warn(liveConflict);
+        return;
+      }
       const requestSaveSeq = state.reviewSaveSeq;
       const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/merge`, {
         ordinals: opSnap.ordinals,
@@ -7132,7 +10053,13 @@ export function initReviewView(container, ctx) {
       if (res?.detail) {
         _applyBatchDetail(res.detail, { keepSpeaker: true, keepOrdinal: mergedOrd, preserveUndo: true, requestSaveSeq });
       }
-      _pushBatchEditUndo({ label: "合并片段", prevOrdinal: opSnap.prevOrd, prevSpeaker: opSnap.prevSpeaker });
+      _pushBatchEditUndo({
+        label: "合并片段",
+        opId: res?.op_id ?? res?.undo_op_id ?? null,
+        syncDetail: res?.detail || null,
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+      });
       const n = opSnap.ordinals.length;
       const sttHint = Number(res?.stt_queued || 0) > 0 ? "，后台正在静默识别台词…" : "";
       if (res?.fallback_reason) {
@@ -7268,10 +10195,14 @@ export function initReviewView(container, ctx) {
       state.activeSpeaker &&
       (targetSeg ? !_segMatchesActiveSpeaker(targetSeg) : nb.speaker_label !== state.activeSpeaker)
     ) {
-      const nextSpk =
-        String(targetSeg?.speaker_label || nb.speaker_label || "").trim() ||
-        (_hasMultiSpeakers() && targetSeg && _isRemainingSegment(targetSeg) ? REMAINING_SPEAKER_KEY : "");
-      state.activeSpeaker = nextSpk;
+      const nextConcreteSpk = String(targetSeg?.speaker_label || nb.speaker_label || "").trim();
+      if (nextConcreteSpk) {
+        _setSpeakerFilter("speaker", nextConcreteSpk);
+      } else if (_hasMultiSpeakers() && targetSeg && _isRemainingSegment(targetSeg)) {
+        _setSpeakerFilter("unassigned", "");
+      } else {
+        _setSpeakerFilter("all", "");
+      }
       if (state.seedMode && _isNonSeedableSpeaker(state.activeSpeaker)) {
         state.seedMode = false;
         if (state.filter === "seeds") state.filter = "all";
@@ -7340,7 +10271,13 @@ export function initReviewView(container, ctx) {
         });
         state.contextPadCustomized = opSnap.savedCust;
       }
-      _pushBatchEditUndo({ label: "归入角色", prevOrdinal: opSnap.prevOrd, prevSpeaker: opSnap.prevSpeaker });
+      _pushBatchEditUndo({
+        label: "归入角色",
+        opId: res?.op_id ?? res?.undo_op_id ?? null,
+        syncDetail: res?.detail || null,
+        prevOrdinal: opSnap.prevOrd,
+        prevSpeaker: opSnap.prevSpeaker,
+      });
       toast.success(`已将 #${_padOrd(opSnap.ordinal)} 归入「${opSnap.targetRole}」`);
     } catch (err) {
       toast.error(`归入角色失败：${err.message}`);
@@ -7350,33 +10287,110 @@ export function initReviewView(container, ctx) {
     }
   }
 
-  function _syncToolModeButtons() {
-    const markBtn = container.querySelector("#tp-mark-mode");
-    const spanBtn = container.querySelector("#tp-span-mode");
-    if (markBtn) {
-      markBtn.classList.toggle("is-active", state.markMode);
-      markBtn.classList.toggle("btn-accent-soft", state.markMode);
-      markBtn.classList.toggle("btn-ghost", !state.markMode);
-    }
-    if (spanBtn) {
-      spanBtn.classList.toggle("is-active", state.spanMode);
-      spanBtn.classList.toggle("btn-accent-soft", state.spanMode);
-      spanBtn.classList.toggle("btn-ghost", !state.spanMode);
-    }
-  }
-
   function _setToolMode(mode) {
     state.markMode = mode === "mark";
     state.spanMode = mode === "span";
     if (state.markMode) {
-      deck.setMarkMode(true);
+      deck.setMarkMode?.(true);
     } else if (state.spanMode) {
-      deck.setSpanMode(true);
+      deck.setSpanMode?.(true);
     } else {
-      deck.setMarkMode(false);
-      deck.setSpanMode(false);
+      deck.setMarkMode?.(false);
+      deck.setSpanMode?.(false);
     }
-    _syncToolModeButtons();
+  }
+
+  function _validateExciseIntervals(seg, rawIntervals, effStart, effEnd) {
+    const lo = Number(effStart);
+    const hi = Number(effEnd);
+    const activeDur = Math.max(0, hi - lo);
+    if (!seg || !Number.isFinite(lo) || !Number.isFinite(hi) || activeDur <= 0) {
+      return { ok: false, reason: "当前片段无有效音频区间，无法剪除" };
+    }
+    const cuts = [];
+    let overlapTotal = 0;
+    for (const pair of Array.isArray(rawIntervals) ? rawIntervals : []) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      let a = Number(pair[0]);
+      let b = Number(pair[1]);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      if (a > b) [a, b] = [b, a];
+      const ca = Math.max(lo, a);
+      const cb = Math.min(hi, b);
+      if (cb - ca >= 0.02 - 1e-9) {
+        cuts.push([ca, cb]);
+      }
+    }
+    cuts.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const mergedCuts = [];
+    for (const [a, b] of cuts) {
+      if (mergedCuts.length && a <= mergedCuts[mergedCuts.length - 1][1] + 1e-9) {
+        mergedCuts[mergedCuts.length - 1][1] = Math.max(mergedCuts[mergedCuts.length - 1][1], b);
+      } else {
+        mergedCuts.push([a, b]);
+      }
+    }
+    for (const [a, b] of mergedCuts) {
+      overlapTotal += b - a;
+    }
+    if (overlapTotal < 0.03 - 1e-6) {
+      return { ok: false, reason: "选区未覆盖当前片段有效区间（至少需重叠 0.03 秒）" };
+    }
+    const kept = [];
+    let cursor = lo;
+    for (const [a, b] of mergedCuts) {
+      if (a - cursor >= 0.02 - 1e-9) {
+        kept.push([cursor, a]);
+      }
+      cursor = Math.max(cursor, b);
+    }
+    if (hi - cursor >= 0.02 - 1e-9) {
+      kept.push([cursor, hi]);
+    }
+    const newDuration = kept.reduce((sum, [a, b]) => sum + (b - a), 0);
+    if (newDuration < 0.20 - 1e-6) {
+      return { ok: false, reason: "剪除后剩余音频不足 0.20 秒，无法剪除" };
+    }
+    const rev = _rev(seg);
+    const rawExclusions = rev?.label === "partial" ? _getIntervals(rev) : [];
+    if (rawExclusions.length > 0) {
+      const coreDur = deck.duration > 0 ? deck.duration : _getSegmentCoreDuration(seg);
+      const exclusions = mergeIntervals(rawExclusions, coreDur > 0 ? coreDur : Infinity);
+      const projected = [];
+      let offset = 0;
+      for (const [kStart, kEnd] of kept) {
+        for (const [a, b] of exclusions) {
+          const left = Math.max(kStart, a);
+          const right = Math.min(kEnd, b);
+          if (right <= left) continue;
+          const pLo = Math.max(0, offset + left - kStart);
+          const pHi = Math.min(newDuration, offset + right - kStart);
+          if (projected.length && pLo <= projected[projected.length - 1][1] + 1e-9) {
+            projected[projected.length - 1][1] = Math.max(projected[projected.length - 1][1], pHi);
+          } else {
+            projected.push([pLo, pHi]);
+          }
+        }
+        offset += kEnd - kStart;
+      }
+      const residual = projected
+        .map(([a, b]) => [Number(a.toFixed(6)), Number(b.toFixed(6))])
+        .filter(([a, b]) => b - a >= 0.01 - 1e-9);
+      if (residual.length > 0 && !hasValidKeepSegment(newDuration, residual, 0, newDuration)) {
+        const cleanTotal = computeKeepSegments(newDuration, residual, 0, newDuration).reduce(
+          (sum, [a, b]) => sum + (b - a),
+          0
+        );
+        return {
+          ok: false,
+          reason:
+            cleanTotal < 0.01
+              ? "剪除后剩余音频将全部落入混入污染区间，无法剪除"
+              : `剪除后与现有混入区间冲突，剩余有效保留段不足 ${MIN_KEEP_SEGMENT_SEC.toFixed(2)} 秒，无法剪除`,
+        };
+      }
+    }
+    return { ok: true, reason: "" };
   }
 
   function _resolveSpanTargetSpeaker(seg) {
@@ -7423,15 +10437,23 @@ export function initReviewView(container, ctx) {
       const targetSpeaker = _resolveSpanTargetSpeaker(seg);
       const hasCtx = Boolean(seg?.context?.available);
       const clipDur = deck.duration > 0 ? deck.duration : Number(seg?.duration || 0);
-      const effSpanDur = hasCtx ? spanDur : Math.max(0, Math.min(sB, clipDur) - Math.max(sA, 0));
+      const coreStart = Math.max(0, Number(seg?.context?.core_start) || 0);
+      const stemDur = Number(seg?.context?.stem_duration);
+      const ctxStart = Math.max(0, coreStart + sA);
+      const ctxEnd = Number.isFinite(stemDur) && stemDur > 0 ? Math.min(stemDur, coreStart + sB) : coreStart + sB;
+      const effSpanDur = hasCtx
+        ? Math.max(0, ctxEnd - ctxStart)
+        : Math.max(0, Math.min(sB, clipDur) - Math.max(sA, 0));
       const hasAudioSource = Boolean(hasCtx || (seg && (seg.path || seg.file || seg.audio_file) && clipDur > 0));
-      const longEnough = effSpanDur >= 0.20 - 1e-6;
+      const tooShort = effSpanDur < CREATE_SPAN_MIN_SEC - 1e-6;
+      const tooLong = effSpanDur > CREATE_SPAN_MAX_SEC + 1e-6;
+      const validDuration = !tooShort && !tooLong;
       const autoJumpOnCreate = Boolean(store.settings.auto_jump_on_create ?? true);
 
       if (hasMultiSpeakers) {
         if (targetSpeaker) {
           createBtn.textContent = `+ 收录到 ${targetSpeaker}`;
-          const enabled = !locked && structEditable && hasAudioSource && longEnough;
+          const enabled = !locked && structEditable && hasAudioSource && validDuration;
           createBtn.disabled = !enabled;
           if (!structEditable) {
             createBtn.title = structHint;
@@ -7439,8 +10461,10 @@ export function initReviewView(container, ctx) {
             createBtn.title = "正在处理片段操作，请稍候";
           } else if (!hasAudioSource) {
             createBtn.title = "当前片段无可用音频源，无法收录为新句";
-          } else if (!longEnough) {
+          } else if (tooShort) {
             createBtn.title = "选区时长需至少 0.20 秒才能收录为新句";
+          } else if (tooLong) {
+            createBtn.title = "圈选补录区间不能超过 60.0 秒，请缩小选区范围";
           } else {
             createBtn.title = autoJumpOnCreate
               ? `将圈选区间收录到「${targetSpeaker}」、自动跳至新句并后台识别台词`
@@ -7453,7 +10477,7 @@ export function initReviewView(container, ctx) {
         }
       } else {
         createBtn.textContent = "+ 收录为新句";
-        const enabled = !locked && structEditable && hasAudioSource && longEnough;
+        const enabled = !locked && structEditable && hasAudioSource && validDuration;
         createBtn.disabled = !enabled;
         if (!structEditable) {
           createBtn.title = structHint;
@@ -7461,8 +10485,10 @@ export function initReviewView(container, ctx) {
           createBtn.title = "正在处理片段操作，请稍候";
         } else if (!hasAudioSource) {
           createBtn.title = "当前片段无可用音频源，无法收录为新句";
-        } else if (!longEnough) {
+        } else if (tooShort) {
           createBtn.title = "选区时长需至少 0.20 秒才能收录为新句";
+        } else if (tooLong) {
+          createBtn.title = "圈选补录区间不能超过 60.0 秒，请缩小选区范围";
         } else {
           createBtn.title = autoJumpOnCreate
             ? "将圈选区间收录为新句、自动跳至新句并后台识别台词"
@@ -7475,18 +10501,15 @@ export function initReviewView(container, ctx) {
     if (exciseBtn) {
       const effStart = deck.effectiveStart();
       const effEnd = deck.effectiveEnd();
-      const ov = Math.max(0, Math.min(sB, effEnd) - Math.max(sA, effStart));
-      const rem = deck.activeDuration() - ov;
-      const canExcise = !locked && structEditable && ov >= 0.03 - 1e-6 && rem >= 0.20 - 1e-6;
+      const exciseCheck = _validateExciseIntervals(seg, [[sA, sB]], effStart, effEnd);
+      const canExcise = !locked && structEditable && exciseCheck.ok;
       exciseBtn.disabled = !canExcise;
       if (!structEditable) {
         exciseBtn.title = structHint;
       } else if (locked) {
         exciseBtn.title = "正在处理片段操作，请稍候";
-      } else if (ov < 0.03 - 1e-6) {
-        exciseBtn.title = "选区未覆盖当前片段有效区间（至少需重叠 0.03 秒）";
-      } else if (rem < 0.20 - 1e-6) {
-        exciseBtn.title = "剪除后剩余音频不足 0.20 秒，无法剪除";
+      } else if (!exciseCheck.ok) {
+        exciseBtn.title = exciseCheck.reason;
       } else {
         exciseBtn.title = "直接从当前片段中剪除该选区并无缝拼接为单句";
       }
@@ -7513,8 +10536,20 @@ export function initReviewView(container, ctx) {
 
     const relStart = hasCtx ? sA : Math.max(0, Math.min(clipDur, sA));
     const relEnd = hasCtx ? sB : Math.max(0, Math.min(clipDur, sB));
-    const effSpanDur = Math.max(0, relEnd - relStart);
-    if (effSpanDur < 0.20 - 1e-6) return;
+    const coreStart = Math.max(0, Number(seg?.context?.core_start) || 0);
+    const stemDur = Number(seg?.context?.stem_duration);
+    const ctxStart = Math.max(0, coreStart + relStart);
+    const ctxEnd =
+      Number.isFinite(stemDur) && stemDur > 0 ? Math.min(stemDur, coreStart + relEnd) : coreStart + relEnd;
+    const effSpanDur = hasCtx ? Math.max(0, ctxEnd - ctxStart) : Math.max(0, relEnd - relStart);
+    if (effSpanDur < CREATE_SPAN_MIN_SEC - 1e-6) {
+      toast.warn("圈选补录区间时长需至少 0.20 秒");
+      return;
+    }
+    if (effSpanDur > CREATE_SPAN_MAX_SEC + 1e-6) {
+      toast.warn("圈选补录区间时长不能超过 60.0 秒，请缩小选区范围后再收录");
+      return;
+    }
 
     const hasMultiSpeakers = _hasMultiSpeakers();
     const targetSpeaker = _resolveSpanTargetSpeaker(seg);
@@ -7583,6 +10618,8 @@ export function initReviewView(container, ctx) {
       }
       _pushBatchEditUndo({
         label: "收录新句",
+        opId: res?.op_id ?? res?.undo_op_id ?? null,
+        syncDetail: res?.detail || null,
         prevOrdinal: opSnap.prevOrd,
         prevSpeaker: opSnap.prevSpeaker,
         prevFilter: opSnap.prevFilter,
@@ -7618,6 +10655,11 @@ export function initReviewView(container, ctx) {
     }
   }
 
+  async function exciseSelectedSpan() {
+    if (!Array.isArray(deck.spanSelect) || deck.spanSelect.length < 2) return;
+    await exciseIntervals([[deck.spanSelect[0], deck.spanSelect[1]]]);
+  }
+
   async function exciseIntervals(intervals) {
     const seg = _seg();
     if (!seg || !state.currentBatch || _isInteractionLocked()) return;
@@ -7631,6 +10673,17 @@ export function initReviewView(container, ctx) {
       .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(b - a) >= 0.03 - 1e-6)
       .map(([a, b]) => (a <= b ? [Number(a.toFixed(4)), Number(b.toFixed(4))] : [Number(b.toFixed(4)), Number(a.toFixed(4))]));
     if (!clean.length) return;
+
+    const effStart = deck.duration > 0 ? deck.effectiveStart() : Number(deck.leftDelta || 0);
+    const effEnd =
+      deck.duration > 0
+        ? deck.effectiveEnd()
+        : _getSegmentCoreDuration(seg) + Number(deck.rightDelta || 0);
+    const exciseCheck = _validateExciseIntervals(seg, clean, effStart, effEnd);
+    if (!exciseCheck.ok) {
+      toast.warn(exciseCheck.reason);
+      return;
+    }
 
     const opSnap = {
       batchId: state.currentBatch,
@@ -7651,8 +10704,7 @@ export function initReviewView(container, ctx) {
     try {
       _cancelAutoEditStt(seg);
       _clearPendingEditSttState(seg);
-      if (opSnap.segKey) state.recentSttByFile.delete(opSnap.segKey);
-      state.recentSttByFile.delete(`ord:${opSnap.ordinal}`);
+      _deleteRecentSttForSeg(seg, opSnap.ordinal);
       const saved = await flushPendingSave();
       if (!saved) return;
       if (!(await flushSeedSaves())) {
@@ -7694,6 +10746,8 @@ export function initReviewView(container, ctx) {
       }
       _pushBatchEditUndo({
         label: "剪除选区",
+        opId: res?.op_id ?? res?.undo_op_id ?? null,
+        syncDetail: res?.detail || null,
         prevOrdinal: opSnap.prevOrd,
         prevSpeaker: opSnap.prevSpeaker,
         affectedPaths: [opSnap.oldPath, nextPath].filter(Boolean),
@@ -7712,18 +10766,10 @@ export function initReviewView(container, ctx) {
   function _findSegmentIndexForSttEvent(ev) {
     const segs = state.detail?.segments;
     if (!Array.isArray(segs) || !ev) return -1;
-    const norm = (v) => String(v || "").replace(/\\/g, "/");
-    const evFile = norm(ev.audio_file);
+    const evFile = _normSttPath(ev.audio_file);
     const evOrd = ev.ordinal != null && String(ev.ordinal).trim() !== "" ? Number(ev.ordinal) : NaN;
+    const hasOrd = Number.isFinite(evOrd);
     const matchOrd = (s) => s?.ordinal != null && String(s.ordinal).trim() !== "" && Number(s.ordinal) === evOrd;
-    const pick = (indices) => {
-      if (indices.length === 1) return indices[0];
-      if (indices.length > 1 && Number.isFinite(evOrd)) {
-        const hit = indices.find((i) => matchOrd(segs[i]));
-        if (hit !== undefined) return hit;
-      }
-      return -1;
-    };
     if (evFile) {
       const matchAll = (pred) => {
         const indices = [];
@@ -7733,58 +10779,126 @@ export function initReviewView(container, ctx) {
         return indices;
       };
       const byExact = matchAll(
-        (s) => norm(s.relative) === evFile || norm(s.audio_file) === evFile || norm(s.file) === evFile || norm(s.path) === evFile
+        (s) =>
+          _normSttPath(s.relative) === evFile ||
+          _normSttPath(s.audio_file) === evFile ||
+          _normSttPath(s.file) === evFile ||
+          _normSttPath(s.path) === evFile
       );
-      if (byExact.length) return pick(byExact);
+      if (hasOrd && byExact.length) {
+        const hit = byExact.find((i) => matchOrd(segs[i]));
+        if (hit !== undefined) return hit;
+      }
 
       const suffix = evFile.startsWith("/") ? evFile : `/${evFile}`;
-      const bySuffix = matchAll((s) => norm(s.path).endsWith(suffix));
-      if (bySuffix.length) return pick(bySuffix);
+      const bySuffix = matchAll(
+        (s) => _normSttPath(s.path).endsWith(suffix) || _normSttPath(s.relative).endsWith(suffix)
+      );
+      if (hasOrd && bySuffix.length) {
+        const hit = bySuffix.find((i) => matchOrd(segs[i]));
+        if (hit !== undefined) return hit;
+      }
 
-      const evBase = basename(evFile);
-      return evBase
-        ? pick(matchAll((s) => (s.filename || basename(s.relative || s.path || s.audio_file || "")) === evBase))
-        : -1;
+      const evBase = !evFile.includes("/") ? basename(evFile) : "";
+      const byBase = evBase
+        ? matchAll((s) => (s.filename || basename(s.relative || s.path || s.audio_file || "")) === evBase)
+        : [];
+      if (hasOrd && byBase.length) {
+        const hit = byBase.find((i) => matchOrd(segs[i]));
+        if (hit !== undefined) return hit;
+      }
+
+      // Path-only fallback (e.g. after structural edit or ordinal-less event): ONLY when unique in batch
+      if (byExact.length === 1) return byExact[0];
+      if (byExact.length > 1) return -1;
+      if (bySuffix.length === 1) return bySuffix[0];
+      if (bySuffix.length > 1) return -1;
+      if (evFile.includes("/")) return -1;
+      if (byBase.length === 1) return byBase[0];
+      return -1;
     }
-    return Number.isFinite(evOrd) ? segs.findIndex(matchOrd) : -1;
+    return hasOrd ? segs.findIndex(matchOrd) : -1;
+  }
+
+  function _recordSttTerminalEvent(seg, ev, eventKey) {
+    const termSeq = ++sttTerminalEventSeq;
+    const batchName = ev?.batch || state.currentBatch;
+    const sKey = seg ? _segSttKey(seg, batchName) : "";
+    if (sKey) {
+      state.sttTerminalSeqBySeg.set(sKey, termSeq);
+      state.sttStartPending.delete(sKey);
+    }
+    if (eventKey && eventKey !== sKey) {
+      state.sttTerminalSeqBySeg.set(eventKey, termSeq);
+      state.sttStartPending.delete(eventKey);
+    }
+    const ordVal = seg?.ordinal ?? ev?.ordinal;
+    const ordKey = _sttOrdKey(ordVal, batchName);
+    if (ordKey) {
+      state.sttTerminalSeqBySeg.set(ordKey, termSeq);
+      state.sttStartPending.delete(ordKey);
+    }
   }
 
   function _handleSegmentSttEvent(ev) {
-    if (!ev || ev.batch !== state.currentBatch || !state.detail) return;
+    if (!ev) return;
+    const isTerminalStatus = ev.status === "done" || ev.status === "error" || ev.status === "cancelled";
+    const batchMatches = Boolean(
+      state.detail &&
+        (ev.batch === state.currentBatch ||
+          (ev.batch_path && state.detail.path && String(ev.batch_path) === String(state.detail.path)))
+    );
+    if (!batchMatches) {
+      if (isTerminalStatus && ev.batch && ev.batch === state.loadingBatch) {
+        _cacheRecentSttEvent(ev);
+      }
+      return;
+    }
     const eventKey = _eventSttKey(ev);
     const segIdx = _findSegmentIndexForSttEvent(ev);
     if (segIdx < 0) {
+      if (isTerminalStatus) _recordSttTerminalEvent(null, ev, eventKey);
       _cacheRecentSttEvent(ev);
       return;
     }
 
     const seg = state.detail.segments[segIdx];
     const segKey = _segSttKey(seg);
+    if (isTerminalStatus) {
+      _recordSttTerminalEvent(seg, ev, eventKey);
+    }
     const isCurrent = segIdx === state.currentSegIndex;
     const targetField = ev.target_field || "text";
     const isEditField = targetField === "revised_text" || targetField === "partial_text";
+    const eventSig = ev.edit_sig !== undefined && ev.edit_sig !== null ? ev.edit_sig : ev.audio_sig;
 
     if (isEditField) {
       const segOrd = Number(seg.ordinal);
       const ordStr = String(seg.ordinal);
       const curRev = state.reviews[ordStr];
       const localSig = _sttEditSignature(curRev);
-      const sigMatches = _sttEditSigMatches(localSig, ev.edit_sig);
+      const sigMatches = _sttEditSigMatches(localSig, eventSig);
       const pendingInfo = segKey ? state.autoSttPending.get(segKey) : undefined;
       const hasNewerPending = Boolean(
         pendingInfo &&
           pendingInfo.sig &&
-          ev.edit_sig != null &&
-          ev.edit_sig !== "" &&
-          !_sttEditSigMatches(pendingInfo.sig, ev.edit_sig)
+          eventSig != null &&
+          eventSig !== "" &&
+          !_sttEditSigMatches(pendingInfo.sig, eventSig)
       );
 
       if (ev.status === "running") {
         if (!sigMatches) return;
-        if (eventKey) state.recentSttByFile.delete(eventKey);
+        _deleteRecentSttForSeg(seg, seg.ordinal, eventKey);
         seg.stt_pending = true;
-        if (segKey && (!pendingInfo || !_sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
-          state.autoSttPending.set(segKey, { sig: localSig, token: pendingInfo?.token ?? 0 });
+        if (segKey && (!pendingInfo || !_sttEditSigMatches(pendingInfo.sig, eventSig))) {
+          state.autoSttPending.set(segKey, {
+            sig: localSig,
+            token: pendingInfo?.token ?? 0,
+            manual: ev.auto === false,
+          });
+        } else if (segKey && pendingInfo && ev.auto === false && !pendingInfo.manual) {
+          pendingInfo.manual = true;
         }
         _renderVirtualRows();
         if (isCurrent) {
@@ -7796,13 +10910,17 @@ export function initReviewView(container, ctx) {
 
       if (ev.status === "cancelled") {
         if (hasNewerPending) return;
-        if (eventKey) state.recentSttByFile.delete(eventKey);
+        _deleteRecentSttForSeg(seg, seg.ordinal, eventKey);
         seg.stt_pending = false;
-        if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+        if (segKey && pendingInfo && (!eventSig || _sttEditSigMatches(pendingInfo.sig, eventSig))) {
           state.autoSttPending.delete(segKey);
         }
         if (segKey && (sigMatches || !localSig)) {
           state.autoSttRequestDraftSeq.delete(segKey);
+        }
+        if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
+          const evRev = _normalizeReviewRevision(ev.review_revision);
+          if (evRev !== null) state.reviewRevision = evRev;
         }
         _renderVirtualRows();
         if (isCurrent && !state.saveTimer) {
@@ -7815,7 +10933,7 @@ export function initReviewView(container, ctx) {
       if (ev.status === "done") {
         if (hasNewerPending) return;
         seg.stt_pending = false;
-        if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+        if (segKey && pendingInfo && (!eventSig || _sttEditSigMatches(pendingInfo.sig, eventSig))) {
           state.autoSttPending.delete(segKey);
         }
         if (!sigMatches) {
@@ -7831,31 +10949,46 @@ export function initReviewView(container, ctx) {
         if (segKey) state.autoSttRequestDraftSeq.delete(segKey);
         const segManualSeq = (segKey && state.manualEditSeqBySeg.get(segKey)) || 0;
         const hasPendingManualText = Number.isFinite(segOrd) && state.manualTextVersions.has(segOrd);
+        const isInlineDirtyOnSeg = Boolean(
+          state.inlineEditOrd !== null &&
+            Number(state.inlineEditOrd) === segOrd &&
+            state.inlineEditDraftVal !== state.inlineEditInitialVal
+        );
         const hasUnsavedDraftOnSeg =
           hasPendingManualText ||
+          isInlineDirtyOnSeg ||
           (state.transcriptDirtyOrd != null && Number(state.transcriptDirtyOrd) === segOrd) ||
           (state.transcriptDraftSeq > state.transcriptSavedSeq &&
             state.transcriptDraftOrd != null &&
             Number(state.transcriptDraftOrd) === segOrd);
         const editedByDraftSeq =
-          reqDraftSeq !== undefined &&
-          ((state.transcriptDraftSeq !== reqDraftSeq &&
-            state.transcriptDraftOrd != null &&
-            Number(state.transcriptDraftOrd) === segOrd) ||
-            segManualSeq > reqDraftSeq);
+          reqDraftSeq !== undefined
+            ? (state.transcriptDraftSeq !== reqDraftSeq &&
+                state.transcriptDraftOrd != null &&
+                Number(state.transcriptDraftOrd) === segOrd) ||
+              segManualSeq > reqDraftSeq
+            : segManualSeq > 0;
         const userEditedSinceRequest = hasUnsavedDraftOnSeg || editedByDraftSeq;
+        const isManualTrigger = Boolean(pendingInfo?.manual) || ev.auto === false;
+        const hasSavedManualText =
+          !isManualTrigger &&
+          (targetField === "partial_text"
+            ? Boolean(String(curRev?.partial_text ?? "").trim()) && !curRev?.partial_stt_auto
+            : Boolean(String(curRev?.revised_text ?? "").trim()) && !curRev?.boundary_stt_auto);
 
-        if (userEditedSinceRequest) {
+        if (userEditedSinceRequest || hasSavedManualText) {
           _cacheRecentSttEvent(ev, { blockedManual: true });
           _renderVirtualRows();
-          if (!state.saveTimer) {
+          if (userEditedSinceRequest && !state.saveTimer) {
             scheduleSaveReviews(150);
+          } else if (isCurrent && !state.saveTimer && !_isReviewDirty()) {
+            _setSaveIndicator("", "就绪");
           }
           _syncSttButton();
           return;
         }
 
-        _cacheRecentSttEvent(ev);
+        _cacheRecentSttEvent(ev, { manualTrigger: isManualTrigger });
         const nextText = String(ev.text || "");
         let rev = state.reviews[ordStr];
         if (!rev || typeof rev !== "object") {
@@ -7876,12 +11009,34 @@ export function initReviewView(container, ctx) {
             delete rev.partial_texts;
           }
         }
+        const resolvedSttEditSig = ev.stt_edit_sig || eventSig || localSig;
+        if (resolvedSttEditSig) {
+          rev.stt_edit_sig = resolvedSttEditSig;
+        }
+        if (ev.language) {
+          const langCode = String(ev.language).trim();
+          if (langCode) {
+            rev.language = langCode;
+            const resolvedLangSig = ev.language_sig || eventSig || localSig;
+            if (resolvedLangSig) {
+              rev.language_sig = resolvedLangSig;
+            }
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
+          const evRev = _normalizeReviewRevision(ev.review_revision);
+          if (evRev !== null) state.reviewRevision = evRev;
+        }
+        if (state.detail?.reviews && typeof state.detail.reviews === "object") {
+          state.detail.reviews[ordStr] = JSON.parse(JSON.stringify(rev));
+        }
         const recentSttKey = `${segOrd}\0${String(seg.filename || "")}`;
         const existingRecent = state.recentSavedTranscripts.get(recentSttKey);
         if (existingRecent && existingRecent.field === targetField) {
           state.recentSavedTranscripts.delete(recentSttKey);
         }
 
+        _syncCleanInlineEditFromSeg(seg, rev);
         _renderVirtualRows();
         const curSeg = _seg();
         if (curSeg && !isCurrent) {
@@ -7891,13 +11046,7 @@ export function initReviewView(container, ctx) {
           }
         }
         if (isCurrent) {
-          const ta = container.querySelector("#rev-transcript");
-          const isPartial = rev.label === "partial";
-          if (ta && ((targetField === "partial_text" && isPartial) || (targetField === "revised_text" && !isPartial))) {
-            ta.value = nextText;
-            _autoGrowTextarea(ta);
-          }
-          _syncPartialFullHint(seg, rev, ta);
+          _renderSegmentLangPill(seg, rev);
           _setSaveIndicator("saved", "后台 STT 已更新");
         }
         _syncSttButton();
@@ -7906,10 +11055,10 @@ export function initReviewView(container, ctx) {
 
       if (ev.status === "error") {
         if (hasNewerPending) return;
-        if (eventKey) state.recentSttByFile.delete(eventKey);
+        _deleteRecentSttForSeg(seg, seg.ordinal, eventKey);
         if (sigMatches) {
           seg.stt_pending = false;
-          if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+          if (segKey && pendingInfo && (!eventSig || _sttEditSigMatches(pendingInfo.sig, eventSig))) {
             state.autoSttPending.delete(segKey);
           }
           if (segKey) state.autoSttRequestDraftSeq.delete(segKey);
@@ -7918,7 +11067,7 @@ export function initReviewView(container, ctx) {
             _setSaveIndicator("error", "STT 失败");
           }
           _syncSttButton();
-        } else if (segKey && pendingInfo && (!ev.edit_sig || _sttEditSigMatches(pendingInfo.sig, ev.edit_sig))) {
+        } else if (segKey && pendingInfo && (!eventSig || _sttEditSigMatches(pendingInfo.sig, eventSig))) {
           seg.stt_pending = false;
           state.autoSttPending.delete(segKey);
           _renderVirtualRows();
@@ -7930,7 +11079,7 @@ export function initReviewView(container, ctx) {
     }
 
     if (ev.status === "running") {
-      if (eventKey) state.recentSttByFile.delete(eventKey);
+      _deleteRecentSttForSeg(seg, seg.ordinal, eventKey);
       seg.stt_pending = true;
       _renderVirtualRows();
       if (isCurrent) {
@@ -7941,8 +11090,28 @@ export function initReviewView(container, ctx) {
     }
 
     if (ev.status === "cancelled") {
-      if (eventKey) state.recentSttByFile.delete(eventKey);
+      const pendingInfo = segKey ? state.autoSttPending.get(segKey) : undefined;
+      const localSig = _sttEditSignature(_rev(seg));
+      const hasNewerPending = Boolean(
+        pendingInfo &&
+          pendingInfo.sig &&
+          eventSig != null &&
+          eventSig !== "" &&
+          !_sttEditSigMatches(pendingInfo.sig, eventSig)
+      );
+      if (hasNewerPending) return;
+      _deleteRecentSttForSeg(seg, seg.ordinal, eventKey);
       seg.stt_pending = false;
+      if (segKey && pendingInfo && (!eventSig || _sttEditSigMatches(pendingInfo.sig, eventSig))) {
+        state.autoSttPending.delete(segKey);
+      }
+      if (segKey && (!eventSig || _sttEditSigMatches(localSig, eventSig) || !localSig)) {
+        state.autoSttRequestDraftSeq.delete(segKey);
+      }
+      if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
+        const evRev = _normalizeReviewRevision(ev.review_revision);
+        if (evRev !== null) state.reviewRevision = evRev;
+      }
       _renderVirtualRows();
       if (isCurrent && !state.saveTimer) {
         _setSaveIndicator("", "就绪");
@@ -7953,14 +11122,17 @@ export function initReviewView(container, ctx) {
 
     if (ev.status === "done") {
       const segOrd = Number(seg.ordinal);
+      const ordStr = String(seg.ordinal);
       const hasPendingManualText = Number.isFinite(segOrd) && state.manualTextVersions.has(segOrd);
       _cacheRecentSttEvent(ev, { blockedManual: hasPendingManualText });
       seg.stt_pending = false;
       const nextText = String(ev.text || "");
       seg.text = nextText;
       seg.raw_text = nextText;
+      seg.whisper_text = nextText;
       if (seg.row && typeof seg.row === "object") {
         seg.row.text = nextText;
+        seg.row.whisper_text = nextText;
       }
       if (ev.language) {
         seg.language = ev.language;
@@ -7968,17 +11140,54 @@ export function initReviewView(container, ctx) {
           seg.row.language = ev.language;
         }
       }
-      const rev = _rev(seg);
-      if (
-        !hasPendingManualText &&
-        nextText &&
-        rev &&
-        rev.revised_text !== undefined &&
-        rev.revised_text !== null &&
-        String(rev.revised_text).trim() === ""
-      ) {
-        delete rev.revised_text;
+      if (!hasPendingManualText && (ev.cleared_revised_override === true || ev.cleared_auto_override === true)) {
+        _clearUneditedRevisedOverride(ordStr, segOrd, seg.filename, {
+          clearAny: ev.cleared_revised_override === true,
+        });
       }
+      const rev = state.reviews[ordStr];
+      const hasNoEditSig = !_sttEditSignature(rev);
+      const hasEmptyRevisedOverride = Boolean(
+        rev &&
+          rev.revised_text !== undefined &&
+          rev.revised_text !== null &&
+          String(rev.revised_text).trim() === ""
+      );
+      if (!hasPendingManualText && (ev.cleared_empty_override === true || (hasNoEditSig && hasEmptyRevisedOverride))) {
+        if (rev && hasEmptyRevisedOverride) {
+          delete rev.revised_text;
+          delete rev.boundary_stt_auto;
+          if (!_hasDraftPayload(rev)) {
+            delete state.reviews[ordStr];
+          }
+        }
+        if (state.detail?.reviews && typeof state.detail.reviews === "object") {
+          const detailRev = state.detail.reviews[ordStr];
+          if (
+            detailRev &&
+            detailRev.revised_text !== undefined &&
+            detailRev.revised_text !== null &&
+            String(detailRev.revised_text).trim() === ""
+          ) {
+            delete detailRev.revised_text;
+            delete detailRev.boundary_stt_auto;
+            if (!_hasDraftPayload(detailRev)) {
+              delete state.detail.reviews[ordStr];
+            }
+          }
+        }
+        const recentSttKey = `${segOrd}\0${String(seg.filename || "")}`;
+        const existingRecent = state.recentSavedTranscripts.get(recentSttKey);
+        if (existingRecent && existingRecent.field === "revised_text" && String(existingRecent.value ?? "").trim() === "") {
+          state.recentSavedTranscripts.delete(recentSttKey);
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) {
+        const evRev = _normalizeReviewRevision(ev.review_revision);
+        if (evRev !== null) state.reviewRevision = evRev;
+      }
+      const latestRev = _rev(seg);
+      _syncCleanInlineEditFromSeg(seg, latestRev);
       _renderVirtualRows();
       const curSeg = _seg();
       if (curSeg && !isCurrent) {
@@ -7989,43 +11198,31 @@ export function initReviewView(container, ctx) {
       }
 
       if (isCurrent) {
-        const ta = container.querySelector("#rev-transcript");
-        const isPartial = rev?.label === "partial";
+        const isPartial = latestRev?.label === "partial";
         const hasManualRevision = Boolean(
           hasPendingManualText ||
-            (rev && (isPartial ? Boolean(rev.partial_text) : Boolean(String(rev.revised_text ?? "").trim())))
+            (latestRev &&
+              (isPartial ? Boolean(latestRev.partial_text) : Boolean(String(latestRev.revised_text ?? "").trim())))
+        );
+        const isInlineEditingCur = Boolean(
+          state.inlineEditOrd !== null && Number(state.inlineEditOrd) === Number(seg.ordinal)
         );
         const isDirty =
           hasPendingManualText ||
-          ((state.transcriptDirtyOrd === seg.ordinal ||
-            (state.transcriptDraftSeq > state.transcriptSavedSeq && state.transcriptDraftOrd === seg.ordinal)) &&
-            Boolean(ta && ta.value.trim()));
-        if (isPartial) {
-          _syncPartialFullHint(seg, rev, ta);
-          if (ta && !hasManualRevision && !isDirty) {
-            _setSaveIndicator("saved", "后台 STT 已更新");
-          }
-        } else if (ta && !hasManualRevision && !isDirty) {
-          ta.value = nextText;
-          _autoGrowTextarea(ta);
+          isInlineEditingCur ||
+          state.transcriptDirtyOrd === seg.ordinal ||
+          (state.transcriptDraftSeq > state.transcriptSavedSeq && state.transcriptDraftOrd === seg.ordinal);
+        if (!hasManualRevision && !isDirty) {
           _setSaveIndicator("saved", "后台 STT 已更新");
         }
-        const langPill = container.querySelector("#rev-lang-pill");
-        if (langPill) {
-          const langInfo = _formatLanguageDisplay(seg.language || seg.row?.language || "");
-          if (langInfo) {
-            langPill.textContent = langInfo.short;
-            langPill.title = `识别语种：${langInfo.label}`;
-            langPill.classList.remove("is-hidden");
-          }
-        }
+        _renderSegmentLangPill(seg, latestRev);
       }
       _syncSttButton();
       return;
     }
 
     if (ev.status === "error") {
-      if (eventKey) state.recentSttByFile.delete(eventKey);
+      _deleteRecentSttForSeg(seg, seg.ordinal, eventKey);
       seg.stt_pending = false;
       _renderVirtualRows();
       if (isCurrent) {
@@ -8056,17 +11253,35 @@ export function initReviewView(container, ctx) {
   container.querySelector("#rev-empty-import-btn").addEventListener("click", () => pickAndImportFolder());
 
   container.querySelector("#rev-run-stt-btn").addEventListener("click", (ev) => {
-    const { missingCount, curEmpty, curSeg } = _computeSttNeed();
-    if (missingCount > 1) {
-      if (ev.shiftKey && curSeg) {
-        triggerBatchStt("current", curSeg.ordinal);
-      } else {
-        triggerBatchStt("missing_target");
+    if (sttTriggerBusy || _isInteractionLocked()) return;
+    if (_isRegroupPending()) {
+      toast.warn(REGROUP_PENDING_HINT);
+      return;
+    }
+    const { missingOrdinals, allEligibleOrdinals, curSeg } = _computeSttNeed();
+    const batchScope = !state.activeSpeaker
+      ? "all_missing"
+      : _isRemainingSpeakerActive()
+      ? "missing_unassigned"
+      : "missing_target";
+    if (ev.altKey && ev.shiftKey) {
+      if (allEligibleOrdinals.length === 0) {
+        toast.info("当前视图没有可识别的片段", 2200);
+        return;
       }
-    } else if (curEmpty && curSeg && (missingCount === 1 || missingCount === 0)) {
+      triggerBatchStt(batchScope, null, allEligibleOrdinals, { force: true });
+      return;
+    }
+    if (ev.altKey) {
+      if (missingOrdinals.length === 0) {
+        toast.info("当前视图全部片段已有台词", 2200);
+        return;
+      }
+      triggerBatchStt(batchScope, null, missingOrdinals);
+      return;
+    }
+    if (curSeg && !curSeg.stt_pending) {
       triggerBatchStt("current", curSeg.ordinal);
-    } else if (missingCount > 0) {
-      triggerBatchStt("missing_target");
     }
   });
 
@@ -8094,10 +11309,23 @@ export function initReviewView(container, ctx) {
     if (_isInteractionLocked()) return;
     const cap = ev.target.closest("[data-spk]");
     if (!cap) return;
-    const nextSpk = cap.dataset.spk || "";
-    if (nextSpk === state.activeSpeaker) return;
-    state.activeSpeaker = nextSpk;
-    if (state.seedMode && _isNonSeedableSpeaker(nextSpk)) {
+    const spkMode = cap.dataset.spkMode || "";
+    const rawSpk = cap.dataset.spk || "";
+    const nextMode =
+      spkMode === "unassigned"
+        ? "unassigned"
+        : spkMode === "all"
+        ? "all"
+        : spkMode === "speaker"
+        ? "speaker"
+        : rawSpk
+        ? "speaker"
+        : "all";
+    const nextName = nextMode === "speaker" ? rawSpk : "";
+    if (nextMode === state.speakerFilterMode && nextName === state.selectedSpeakerName) return;
+    if (state.inlineEditOrd !== null) _commitInlineEdit();
+    _setSpeakerFilter(nextMode, nextName);
+    if (state.seedMode && _isNonSeedableSpeaker(state.activeSpeaker)) {
       state.seedMode = false;
       if (state.filter === "seeds") state.filter = "all";
     }
@@ -8138,6 +11366,7 @@ export function initReviewView(container, ctx) {
     if (_isInteractionLocked()) return;
     const chip = ev.target.closest("[data-filter]");
     if (!chip) return;
+    if (state.inlineEditOrd !== null) _commitInlineEdit();
     state.filter = chip.dataset.filter;
     container.querySelectorAll(".filter-chip").forEach((c) => c.classList.toggle("is-active", c === chip));
     _rebuildFiltered(false);
@@ -8147,6 +11376,7 @@ export function initReviewView(container, ctx) {
   // Instant search & sort
   container.querySelector("#rev-search-input").addEventListener("input", (ev) => {
     if (_isInteractionLocked()) return;
+    if (state.inlineEditOrd !== null) _commitInlineEdit();
     state.search = ev.target.value;
     _rebuildFiltered(false);
     _syncSelectionToFiltered({ autoPlay: false });
@@ -8154,6 +11384,7 @@ export function initReviewView(container, ctx) {
 
   container.querySelector("#rev-sort-sel").addEventListener("change", (ev) => {
     if (_isInteractionLocked()) return;
+    if (state.inlineEditOrd !== null) _commitInlineEdit();
     state.sort = ev.target.value || "ordinal";
     _rebuildFiltered(false);
   });
@@ -8190,7 +11421,17 @@ export function initReviewView(container, ctx) {
   window.addEventListener("resize", _closeWaveCtxMenu);
   window.addEventListener("blur", _closeWaveCtxMenu);
 
+  vViewport.addEventListener("mousedown", (ev) => {
+    if (ev.target.closest(".seg-inline-edit")) {
+      ev.stopPropagation();
+    }
+  });
+
   vViewport.addEventListener("click", (ev) => {
+    if (ev.target.closest(".seg-inline-edit")) {
+      ev.stopPropagation();
+      return;
+    }
     if (_isInteractionLocked()) return;
     const row = ev.target.closest("[data-seg-idx]");
     if (!row) return;
@@ -8199,6 +11440,7 @@ export function initReviewView(container, ctx) {
 
     if (ev.ctrlKey || ev.metaKey) {
       ev.preventDefault();
+      if (state.inlineEditOrd !== null) _commitInlineEdit();
       if (
         state.selectedSegIndices.size === 0 &&
         state.currentSegIndex >= 0 &&
@@ -8219,6 +11461,7 @@ export function initReviewView(container, ctx) {
 
     if (ev.shiftKey) {
       ev.preventDefault();
+      if (state.inlineEditOrd !== null) _commitInlineEdit();
       const anchor = state.lastAnchorSegIdx >= 0 ? state.lastAnchorSegIdx : state.currentSegIndex;
       const posA = state.filteredIndices.indexOf(anchor);
       const posB = state.filteredIndices.indexOf(segIdx);
@@ -8237,9 +11480,57 @@ export function initReviewView(container, ctx) {
       return;
     }
 
+    // Avoid re-triggering audio reload on the 2nd click of a double-click on the active row
+    if (ev.detail >= 2 && segIdx === state.currentSegIndex) {
+      return;
+    }
+
     _clearMultiSelection({ render: false });
     state.lastAnchorSegIdx = segIdx;
     selectSegment(segIdx, true);
+  });
+
+  vViewport.addEventListener("dblclick", (ev) => {
+    if (ev.target.closest(".seg-inline-edit")) {
+      ev.stopPropagation();
+      return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (_isInteractionLocked()) return;
+    if (_isRegroupPending()) {
+      toast.warn(REGROUP_PENDING_HINT);
+      return;
+    }
+    const row = ev.target.closest(".vlist-row[data-seg-idx]");
+    if (!row) return;
+    const segIdx = Number(row.dataset.segIdx);
+    if (!Number.isInteger(segIdx) || segIdx < 0) return;
+    _startInlineEdit(segIdx);
+  });
+
+  vViewport.addEventListener("input", (ev) => {
+    if (!ev.target.matches("input.seg-inline-edit")) return;
+    state.inlineEditDraftVal = ev.target.value;
+  });
+
+  vViewport.addEventListener("keydown", (ev) => {
+    if (!ev.target.matches("input.seg-inline-edit")) return;
+    if (ev.key === "Enter") {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      _commitInlineEdit();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _cancelInlineEdit();
+    }
+  });
+
+  vViewport.addEventListener("focusout", (ev) => {
+    if (!ev.target.matches("input.seg-inline-edit")) return;
+    if (inlineEditClosing || state.inlineEditOrd === null) return;
+    _commitInlineEdit();
   });
 
   // Multi-select merge action bar
@@ -8349,11 +11640,7 @@ export function initReviewView(container, ctx) {
     }
   });
   container.querySelector("#btn-span-create").addEventListener("click", createSegmentFromSpan);
-  container.querySelector("#btn-span-excise").addEventListener("click", () => {
-    if (Array.isArray(deck.spanSelect) && deck.spanSelect.length >= 2) {
-      exciseIntervals([[deck.spanSelect[0], deck.spanSelect[1]]]);
-    }
-  });
+  container.querySelector("#btn-span-excise").addEventListener("click", exciseSelectedSpan);
   container.querySelector("#btn-span-cancel").addEventListener("click", () => deck.clearSpanSelect(true));
 
   // Transport controls
@@ -8362,23 +11649,8 @@ export function initReviewView(container, ctx) {
   container.querySelector("#tp-play").addEventListener("click", () => deck.togglePlay());
   container.querySelector("#tp-replay").addEventListener("click", () => deck.replay());
   container.querySelector("#tp-keep-play").addEventListener("click", () => deck.playKeepOnly());
-  container.querySelector("#tp-split-seg").addEventListener("click", splitCurrentSegment);
   container.querySelector("#tp-reset-bounds").addEventListener("click", () => _resetBoundaryAdjust());
   container.querySelector("#tp-clear-partial").addEventListener("click", _clearPartialIntervals);
-
-  container.querySelector("#tp-mark-mode").addEventListener("click", () => {
-    if (_isInteractionLocked()) return;
-    if (_isRegroupPending()) {
-      toast.warn(REGROUP_PENDING_HINT);
-      return;
-    }
-    _setToolMode(state.markMode ? null : "mark");
-  });
-
-  container.querySelector("#tp-span-mode").addEventListener("click", () => {
-    if (_isInteractionLocked()) return;
-    _setToolMode(state.spanMode ? null : "span");
-  });
 
   container.querySelector("#tp-speed-pills").addEventListener("click", (ev) => {
     const pill = ev.target.closest("[data-speed]");
@@ -8388,54 +11660,6 @@ export function initReviewView(container, ctx) {
     const v = _getVideoEl();
     if (v) v.playbackRate = state.speed;
     container.querySelectorAll(".speed-pill").forEach((p) => p.classList.toggle("is-active", p === pill));
-  });
-
-  // Transcript editor (400ms debounced auto-save to revised_text / partial_text; never auto-assigns label)
-  const transcriptEl = container.querySelector("#rev-transcript");
-  transcriptEl.addEventListener("input", (ev) => {
-    if (_isInteractionLocked() || _isRegroupPending()) return;
-    _autoGrowTextarea(ev.target);
-    const seg = _seg();
-    if (!seg) return;
-    const ordStr = String(seg.ordinal);
-    if (state.transcriptDirtyOrd !== seg.ordinal) {
-      _pushUndo([ordStr]);
-      state.transcriptDirtyOrd = seg.ordinal;
-    }
-    const ordNum = Number(seg.ordinal);
-    const segKey = _segSttKey(seg);
-    _cancelAutoEditStt(segKey || seg);
-    state.transcriptDraftSeq += 1;
-    state.transcriptDraftOrd = seg.ordinal;
-    if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
-    let rev = state.reviews[ordStr];
-    if (!rev) {
-      rev = { ordinal: seg.ordinal, filename: seg.filename };
-      state.reviews[ordStr] = rev;
-    } else if (!rev.filename && seg.filename) {
-      rev.filename = seg.filename;
-    }
-    if (rev.label === "partial") {
-      rev.partial_text = ev.target.value;
-      delete rev.partial_texts;
-      delete rev.partial_stt_auto;
-    } else {
-      rev.revised_text = ev.target.value;
-      delete rev.boundary_stt_auto;
-    }
-    const textDirtySeq = _markReviewDirty();
-    _markManualTextDirty(ordNum, textDirtySeq);
-    _renderVirtualRows();
-    _syncSttButton();
-    if (!state.seedMode) {
-      _syncDecisionGridState(seg);
-    }
-    scheduleSaveReviews(400);
-  });
-  transcriptEl.addEventListener("blur", () => {
-    if (state.transcriptDirtyOrd !== null) {
-      state.transcriptDirtyOrd = null;
-    }
   });
 
   // Decision / Seed Hotkey Cards
@@ -8533,6 +11757,14 @@ export function initReviewView(container, ctx) {
   container.querySelector("#seed-cancel-btn").addEventListener("click", exitSeedMode);
   container.querySelector("#seed-run-export-btn").addEventListener("click", exportSelectedSeeds);
 
+  // Export speaker / language manual override tracking (cleared on batch switch)
+  container.querySelector("#exp-speaker")?.addEventListener("input", () => {
+    state.exportSpeakerManual = true;
+  });
+  container.querySelector("#exp-lang")?.addEventListener("change", () => {
+    state.exportLangManual = true;
+  });
+
   // Export fade/pad settings sync
   container.querySelector("#exp-fade-ms").addEventListener("change", (ev) => {
     updateSettings({ export_fade_ms: Number(ev.target.value) }).catch(() => {});
@@ -8542,7 +11774,9 @@ export function initReviewView(container, ctx) {
   });
 
   // Export footer actions
-  container.querySelector("#exp-save-review-btn").addEventListener("click", () => saveReviewsNow(false));
+  container
+    .querySelector("#exp-save-review-btn")
+    .addEventListener("click", () => saveReviewsNow(false, { commitInline: true }));
   container.querySelector("#exp-open-dir-btn").addEventListener("click", async () => {
     const reviewPath = state.detail?.review_path;
     const targetDir = reviewPath ? dirname(reviewPath) : state.detail?.path || store.bootstrap?.directories?.output;
@@ -8599,16 +11833,6 @@ export function initReviewView(container, ctx) {
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && key === "z") {
       if (!isTextEditing) {
         ev.preventDefault();
-        undoLast();
-        return;
-      }
-      if (
-        activeEl?.id === "rev-transcript" &&
-        state.transcriptDirtyOrd === null &&
-        state.undoStack.length > 0
-      ) {
-        ev.preventDefault();
-        activeEl.blur();
         undoLast();
         return;
       }
@@ -8736,29 +11960,47 @@ export function initReviewView(container, ctx) {
         if (state.exportBusy && exportActivity !== "export" && exportActivity !== "merge") {
           state.exportBusy = false;
           _setExportProgress(false, 0, "");
+          _syncSegmentOpButtons();
           toast.info("连接已恢复，导出/合并任务已结束，请检查导出结果", 5200);
         }
 
-        if (llmCorrectBusy && activity !== "llm_correction") {
+        if (llmCorrectBusy) {
           const job = activeLlmCorrectJob;
-          const refs = job?.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
-          activeLlmCorrectJob = null;
-          llmCorrectBusy = false;
-          _syncLlmCorrectButton();
-          if (refs) {
-            refs.closeModal();
+          if (job && !job.submitted) {
+            job.reconnectedBeforeSubmit = true;
+          } else if (activity !== "llm_correction") {
+            const refs = job?.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
+            activeLlmCorrectJob = null;
+            llmCorrectBusy = false;
+            _syncLlmCorrectButton();
+            if (refs) {
+              refs.closeModal();
+            }
+            if (state.currentBatch && !state.batchSwitching && !state.segmentOpBusy) {
+              const targetBatch = state.currentBatch;
+              if (state.saveTimer) {
+                clearTimeout(state.saveTimer);
+                state.saveTimer = null;
+              }
+              const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+              if (state.currentBatch === targetBatch) {
+                const mergeInfo = _mergeServerDetailWithLocalDirty(latestDetail, {
+                  keepSpeaker: true,
+                  keepOrdinal: _seg()?.ordinal ?? null,
+                  preserveUndo: true,
+                  preserveSelection: true,
+                });
+                reloadedDetail = true;
+                if (mergeInfo.droppedCount > 0) {
+                  toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+                }
+                if (mergeInfo.hasLocalDirty && !_isRegroupPending()) {
+                  await saveReviewsNow(true);
+                }
+              }
+            }
+            toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
           }
-          if (state.currentBatch) {
-            await loadBatchDetail(state.currentBatch, {
-              keepSpeaker: true,
-              keepOrdinal: _seg()?.ordinal ?? null,
-              preserveContextPad: state.activeContextPad,
-              preserveUndo: true,
-              preserveSelection: true,
-            });
-            reloadedDetail = true;
-          }
-          toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
         }
       } catch {
         // ignore transient reconnect probe error
@@ -8767,15 +12009,27 @@ export function initReviewView(container, ctx) {
 
     if (hasPendingStt && state.currentBatch) {
       const targetBatch = state.currentBatch;
-      if (!reloadedDetail) {
+      if (!reloadedDetail && !state.batchSwitching && !state.segmentOpBusy) {
         try {
-          await loadBatchDetail(targetBatch, {
-            keepSpeaker: true,
-            keepOrdinal: _seg()?.ordinal ?? null,
-            preserveContextPad: state.activeContextPad,
-            preserveUndo: true,
-            preserveSelection: true,
-          });
+          if (state.saveTimer) {
+            clearTimeout(state.saveTimer);
+            state.saveTimer = null;
+          }
+          const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+          if (state.currentBatch === targetBatch) {
+            const mergeInfo = _mergeServerDetailWithLocalDirty(latestDetail, {
+              keepSpeaker: true,
+              keepOrdinal: _seg()?.ordinal ?? null,
+              preserveUndo: true,
+              preserveSelection: true,
+            });
+            if (mergeInfo.droppedCount > 0) {
+              toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+            }
+            if (mergeInfo.hasLocalDirty && !_isRegroupPending()) {
+              await saveReviewsNow(true);
+            }
+          }
         } catch {
           // ignore transient reconnect refresh error
         }
@@ -8802,15 +12056,18 @@ export function initReviewView(container, ctx) {
     if (ev.status === "running") {
       state.exportBusy = true;
       _setExportProgress(true, ev.progress ?? 0.2, ev.message || "正在导出…");
+      _syncSegmentOpButtons();
     } else if (ev.status === "complete") {
       state.exportBusy = false;
       _setExportProgress(false, 1, "");
+      _syncSegmentOpButtons();
       const cnt = ev.result?.count ?? ev.result?.total_sentences ?? ev.result?.valid_count;
       const label = ev.operation === "merge" ? "多批次数据集已合并完成" : "复核数据集导出完成";
       toast.success(cnt != null ? `${label}（共 ${cnt} 句）` : label, 5000);
     } else if (ev.status === "error") {
       state.exportBusy = false;
       _setExportProgress(false, 0, "");
+      _syncSegmentOpButtons();
       toast.error(`导出失败：${ev.error || ev.message || "未知错误"}`, 6000);
     }
   });
@@ -8826,13 +12083,20 @@ export function initReviewView(container, ctx) {
         toast.warn(REGROUP_PENDING_HINT);
         return;
       }
-      saveReviewsNow(false);
+      saveReviewsNow(false, { commitInline: true });
+    },
+    flushBeforeClose: async () => {
+      const rOk = await flushPendingSave();
+      const sOk = await flushSeedSaves();
+      return Boolean(rOk && sOk);
     },
     handleNativeDrop,
     onActivate: (options = {}) => {
       loadBatches(options.batchName || "", null, {
         forceReload: Boolean(options.batchName),
         preserveCurrentState: true,
+      }).finally(() => {
+        _flushPendingAutoEditStt();
       });
       _clearActivateSync();
       activateSyncRaf = window.requestAnimationFrame(() => {
@@ -8845,15 +12109,18 @@ export function initReviewView(container, ctx) {
       }, 30);
     },
     onDeactivate: () => {
+      if (state.inlineEditOrd !== null) {
+        _commitInlineEdit({ scheduleSave: false });
+      }
       _clearActivateSync();
       _clearAllSpkSelectBlur();
-      _clearAllAutoEditSttTimers({ clearTracking: false });
       _closeWaveCtxMenu();
       deck.cancelDrag?.();
       deck.pause();
       const v = _getVideoEl();
       if (v) v.pause();
-      if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true);
+      if (state.saveTimer || _isReviewDirty()) saveReviewsNow(true, { commitInline: true });
+      _flushPendingAutoEditStt();
     },
   };
 }

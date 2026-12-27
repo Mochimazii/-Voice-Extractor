@@ -233,6 +233,25 @@ function _renderRuntimeMigrationCardHtml({
   `;
 }
 
+function _syncBootstrapTaskSnapshot(targetStore, taskKey, ev) {
+  if (!taskKey || !ev || typeof ev !== "object") return;
+  if (ev.status !== "complete" && ev.status !== "error") return;
+  const boot = targetStore?.bootstrap;
+  if (!boot || typeof boot !== "object") return;
+  if (!boot.tasks || typeof boot.tasks !== "object") {
+    boot.tasks = {};
+  }
+  const prev =
+    boot.tasks[taskKey] && typeof boot.tasks[taskKey] === "object" ? boot.tasks[taskKey] : {};
+  const next = { ...prev, ...ev, status: ev.status };
+  if (ev.status === "complete") {
+    delete next.error;
+  } else if (ev.status === "error") {
+    delete next.result;
+  }
+  boot.tasks[taskKey] = next;
+}
+
 const _TASK_RECONCILE_DELAYS = [1500, 3000, 5000];
 
 export function createTaskReconciler({
@@ -249,6 +268,7 @@ export function createTaskReconciler({
   let taskStarted = false;
   let minValidProbeSeq = 0;
   let pendingPostStartProbe = false;
+  let sawLiveProgress = false;
   let disposed = false;
 
   const clearRetry = () => {
@@ -348,12 +368,18 @@ export function createTaskReconciler({
       }
     },
     noteLiveProgress() {
+      sawLiveProgress = true;
       clearRetry();
+    },
+    verifyNow() {
+      if (disposed || !isActive() || !taskStarted || sawLiveProgress || probing) return;
+      probeNow();
     },
     dispose() {
       disposed = true;
       taskStarted = false;
       pendingPostStartProbe = false;
+      sawLiveProgress = false;
       clearRetry();
       unsubReconcile?.();
       unsubReconcileErr?.();
@@ -960,6 +986,9 @@ export function renderSetupGate(container, ctx) {
 
     bus.on("bootstrap_progress", async (ev) => {
       const cur = _setupBoundBuses.get(bus);
+      if (cur) {
+        _syncBootstrapTaskSnapshot(cur.store, "bootstrap_progress", ev);
+      }
       if (!cur || cur.store.activeView !== "setup") return;
       const rootEl = cur.container;
       const box = rootEl.querySelector("#setup-progress-box");
@@ -1521,6 +1550,77 @@ export function initSettingsView(container, ctx) {
     };
   }
 
+  function _normalizeApiEndpointUrl(rawUrl, kind) {
+    const raw = String(rawUrl || "").trim();
+    if (!raw) return "";
+    if (raw.includes("\\") || /[\x00-\x20]/.test(raw) || /^https?:\/\/[^/?#]*@/.test(raw)) {
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (parsed.port === "0") return null;
+    let path = parsed.pathname.replace(/\/+$/, "") || "/v1";
+    if (kind === "asr") {
+      if (!path.endsWith("/audio/transcriptions")) {
+        path += path.endsWith("/audio") ? "/transcriptions" : "/audio/transcriptions";
+      }
+    } else if (!path.endsWith("/chat/completions")) {
+      path += "/chat/completions";
+    }
+    return `${parsed.protocol}//${parsed.host}${path}`;
+  }
+
+  function _sameApiEndpointUrl(leftUrl, rightUrl, kind) {
+    const left = String(leftUrl || "").trim();
+    const right = String(rightUrl || "").trim();
+    if (left === right) return true;
+    if (!left || !right) return false;
+    const normLeft = _normalizeApiEndpointUrl(left, kind);
+    const normRight = _normalizeApiEndpointUrl(right, kind);
+    return Boolean(normLeft && normRight && normLeft === normRight);
+  }
+
+  function _needsNewKeyForChangedUrl(kind, rawBaseUrl, rawApiKey) {
+    const isAsr = kind === "asr";
+    const s = store.settings || {};
+    const hasSavedKey = Boolean(isAsr ? s.asr_api_key_set : s.llm_api_key_set);
+    if (!hasSavedKey) return false;
+    if (String(rawApiKey || "").trim()) return false;
+    const nextUrl = String(rawBaseUrl || "").trim();
+    if (!nextUrl) return false;
+    if (!_normalizeApiEndpointUrl(nextUrl, kind)) return false;
+    const savedUrl = String((isAsr ? s.asr_api_base_url : s.llm_base_url) || "").trim();
+    return !_sameApiEndpointUrl(nextUrl, savedUrl, kind);
+  }
+
+  function _syncApiKeyPlaceholder(kind) {
+    const isAsr = kind === "asr";
+    const s = store.settings || {};
+    const urlEl = container.querySelector(isAsr ? "#set-asr-api-base-url" : "#set-llm-base-url");
+    const keyEl = container.querySelector(isAsr ? "#set-asr-api-key" : "#set-llm-api-key");
+    if (!keyEl) return;
+    const hasKey = Boolean(isAsr ? s.asr_api_key_set : s.llm_api_key_set);
+    const masked = (isAsr ? s.asr_api_key_masked : s.llm_api_key_masked) || "sk-••••";
+    if (!hasKey) {
+      keyEl.placeholder = isAsr
+        ? "输入 OpenAI 兼容 API Key（本地服务可填任意占位符）"
+        : "输入 OpenAI 兼容 API Key (sk-...)";
+      return;
+    }
+    const curUrl = urlEl ? urlEl.value : isAsr ? s.asr_api_base_url : s.llm_base_url;
+    if (_needsNewKeyForChangedUrl(kind, curUrl, keyEl.value)) {
+      keyEl.placeholder = "接口地址已更改，请重新填写新接口 API Key，或先点击「清除 Key」";
+    } else {
+      keyEl.placeholder = `已保存 (${masked})，留空则保持不变`;
+    }
+  }
+
   function syncUI({ forceFormSync = false } = {}) {
     const s = store.settings;
     const shouldSyncInput = (el, isDirty) =>
@@ -1703,14 +1803,9 @@ export function initSettingsView(container, ctx) {
     if (shouldSyncInput(asrApiModelInput, isSectionDirty("asrApi"))) {
       asrApiModelInput.value = String(s.asr_api_model || "");
     }
-    const asrApiKeyInput = container.querySelector("#set-asr-api-key");
     const asrApiClearBtn = container.querySelector("#set-asr-api-clear-key");
     const asrKeySet = Boolean(s.asr_api_key_set);
-    if (asrApiKeyInput) {
-      asrApiKeyInput.placeholder = asrKeySet
-        ? `已保存 (${s.asr_api_key_masked || "sk-••••"})，留空则保持不变`
-        : "输入 OpenAI 兼容 API Key（本地服务可填任意占位符）";
-    }
+    _syncApiKeyPlaceholder("asr");
     if (asrApiClearBtn) {
       asrApiClearBtn.disabled = !asrKeySet;
     }
@@ -1763,14 +1858,9 @@ export function initSettingsView(container, ctx) {
     if (shouldSyncInput(llmModelInput, isSectionDirty("llm"))) {
       llmModelInput.value = String(s.llm_model || "");
     }
-    const llmKeyInput = container.querySelector("#set-llm-api-key");
     const llmClearBtn = container.querySelector("#set-llm-clear-key");
     const keySet = Boolean(s.llm_api_key_set);
-    if (llmKeyInput) {
-      llmKeyInput.placeholder = keySet
-        ? `已保存 (${s.llm_api_key_masked || "sk-••••"})，留空则保持不变`
-        : "输入 OpenAI 兼容 API Key (sk-...)";
-    }
+    _syncApiKeyPlaceholder("llm");
     if (llmClearBtn) {
       llmClearBtn.disabled = !keySet;
     }
@@ -1880,6 +1970,13 @@ export function initSettingsView(container, ctx) {
     }
   }
 
+  let generalSettingsChain = Promise.resolve(true);
+  const enqueueGeneralSettingsTask = (taskFn) => {
+    const next = generalSettingsChain.catch(() => false).then(taskFn);
+    generalSettingsChain = next;
+    return next;
+  };
+
   async function savePatch(patch, label = "设置已保存", { section = null, toastMs = 1800, submitSeq = null } = {}) {
     const st = section ? formState[section] : null;
     const targetSeq = st ? (submitSeq !== null ? submitSeq : st.editSeq) : null;
@@ -1901,7 +1998,7 @@ export function initSettingsView(container, ctx) {
         return false;
       }
     };
-    const ok = st ? await enqueueSectionTask(section, exec) : await exec();
+    const ok = st ? await enqueueSectionTask(section, exec) : await enqueueGeneralSettingsTask(exec);
     if (st || !ok) {
       syncUI();
     }
@@ -2485,13 +2582,8 @@ export function initSettingsView(container, ctx) {
   const asrApiTestBtn = container.querySelector("#set-asr-api-test");
   const asrApiClearKeyBtn = container.querySelector("#set-asr-api-clear-key");
   const asrApiTestStatusEl = container.querySelector("#set-asr-api-test-status");
-
-  const markAsrApiDirty = () => {
-    markSectionDirty("asrApi");
-  };
-  asrApiUrlInputEl?.addEventListener("input", markAsrApiDirty);
-  asrApiModelInputEl?.addEventListener("input", markAsrApiDirty);
-  asrApiKeyInputEl?.addEventListener("input", markAsrApiDirty);
+  let asrApiTestSeq = 0;
+  let asrApiInFlightToken = 0;
 
   const setAsrApiTestStatus = (mode, text, title = "") => {
     if (!asrApiTestStatusEl) return;
@@ -2500,11 +2592,37 @@ export function initSettingsView(container, ctx) {
     asrApiTestStatusEl.className = `llm-test-status ${mode ? `is-${mode}` : ""}`.trim();
   };
 
+  const invalidateAsrApiTest = () => {
+    asrApiTestSeq += 1;
+    asrApiInFlightToken = 0;
+    setAsrApiTestStatus("", "");
+    if (asrApiTestBtn) asrApiTestBtn.disabled = false;
+  };
+
+  const markAsrApiDirty = () => {
+    markSectionDirty("asrApi");
+    invalidateAsrApiTest();
+    _syncApiKeyPlaceholder("asr");
+    if (_needsNewKeyForChangedUrl("asr", asrApiUrlInputEl?.value, asrApiKeyInputEl?.value)) {
+      setAsrApiTestStatus("err", "接口地址已更改，请重新填写 API Key 或先点击「清除 Key」");
+    }
+  };
+  asrApiUrlInputEl?.addEventListener("input", markAsrApiDirty);
+  asrApiModelInputEl?.addEventListener("input", markAsrApiDirty);
+  asrApiKeyInputEl?.addEventListener("input", markAsrApiDirty);
+
   asrApiSaveBtn?.addEventListener("click", async () => {
     const baseUrl = String(container.querySelector("#set-asr-api-base-url").value || "").trim();
     const model = String(container.querySelector("#set-asr-api-model").value || "").trim();
     const apiKeyInput = container.querySelector("#set-asr-api-key");
     const apiKey = String(apiKeyInput.value || "").trim();
+    if (_needsNewKeyForChangedUrl("asr", baseUrl, apiKey)) {
+      const warnMsg = "ASR 接口地址已更改，出于安全原因不会沿用旧密钥；请为新地址重新填写 API Key，或先点击「清除 Key」清空旧密钥";
+      setAsrApiTestStatus("err", "接口地址已更改，请重新填写 API Key 或先点击「清除 Key」", warnMsg);
+      toast.warn(warnMsg, 4800);
+      apiKeyInput?.focus();
+      return;
+    }
     const patch = {
       asr_api_base_url: baseUrl,
       asr_api_model: model,
@@ -2532,7 +2650,7 @@ export function initSettingsView(container, ctx) {
         if (formState.asrApi.editSeq === submitSeq && formState.asrApi.inFlight === 0) {
           apiKeyInput.value = "";
         }
-        setAsrApiTestStatus("", "");
+        invalidateAsrApiTest();
       }
     } finally {
       asrApiSaveBtn.disabled = false;
@@ -2563,7 +2681,7 @@ export function initSettingsView(container, ctx) {
             markSectionSaved("asrApi", submitSeq);
           }
         }
-        setAsrApiTestStatus("", "");
+        invalidateAsrApiTest();
         toast.success("已清除保存的 ASR API Key", 2000);
         return true;
       } catch {
@@ -2574,18 +2692,42 @@ export function initSettingsView(container, ctx) {
   });
 
   asrApiTestBtn?.addEventListener("click", async () => {
-    const baseUrl = String(container.querySelector("#set-asr-api-base-url").value || "").trim();
-    const model = String(container.querySelector("#set-asr-api-model").value || "").trim();
-    const apiKey = String(container.querySelector("#set-asr-api-key").value || "").trim();
-    const payload = {};
-    if (baseUrl) payload.base_url = baseUrl;
-    if (model) payload.model = model;
+    const baseUrl = String(asrApiUrlInputEl?.value || "").trim();
+    const model = String(asrApiModelInputEl?.value || "").trim();
+    const apiKey = String(asrApiKeyInputEl?.value || "").trim();
+    if (!baseUrl || !model) {
+      const warnMsg =
+        !baseUrl && !model
+          ? "请先填写 ASR 接口地址与模型名称"
+          : !baseUrl
+          ? "请先填写 ASR 接口地址"
+          : "请先填写 ASR 模型名称";
+      setAsrApiTestStatus("err", warnMsg);
+      toast.warn(warnMsg, 3200);
+      (!baseUrl ? asrApiUrlInputEl : asrApiModelInputEl)?.focus();
+      return;
+    }
+    if (_needsNewKeyForChangedUrl("asr", baseUrl, apiKey)) {
+      const warnMsg = "ASR 接口地址已更改，出于安全原因不会把旧密钥发送到新地址；请重新填写新接口的 API Key，或先点击「清除 Key」";
+      setAsrApiTestStatus("err", "接口地址已更改，请重新填写 API Key 或先点击「清除 Key」", warnMsg);
+      toast.warn(warnMsg, 4800);
+      asrApiKeyInputEl?.focus();
+      return;
+    }
+    const payload = {
+      base_url: baseUrl,
+      model,
+    };
     if (apiKey) payload.api_key = apiKey;
 
+    const testSeq = ++asrApiTestSeq;
+    asrApiInFlightToken = testSeq;
+    const editSeqAtStart = formState.asrApi.editSeq;
     asrApiTestBtn.disabled = true;
     setAsrApiTestStatus("loading", "正在测试连接…");
     try {
       const res = await api.post("/api/asr/test", payload);
+      if (testSeq !== asrApiTestSeq || formState.asrApi.editSeq !== editSeqAtStart) return;
       if (res && res.ok !== false) {
         const ms = Math.round(Number(res.latency_ms || 0));
         const modelLabel = res.model ? ` · ${res.model}` : "";
@@ -2597,10 +2739,14 @@ export function initSettingsView(container, ctx) {
         toast.error(`ASR API 测试失败：${reason}`);
       }
     } catch (err) {
+      if (testSeq !== asrApiTestSeq || formState.asrApi.editSeq !== editSeqAtStart) return;
       setAsrApiTestStatus("err", `连接失败：${err.message}`);
       toast.error(`ASR API 测试失败：${err.message}`);
     } finally {
-      asrApiTestBtn.disabled = false;
+      if (asrApiInFlightToken === testSeq) {
+        asrApiInFlightToken = 0;
+        asrApiTestBtn.disabled = false;
+      }
     }
   });
 
@@ -2619,13 +2765,8 @@ export function initSettingsView(container, ctx) {
   const llmTestBtn = container.querySelector("#set-llm-test");
   const llmClearKeyBtn = container.querySelector("#set-llm-clear-key");
   const llmTestStatusEl = container.querySelector("#set-llm-test-status");
-
-  const markLlmDirty = () => {
-    markSectionDirty("llm");
-  };
-  llmUrlInputEl?.addEventListener("input", markLlmDirty);
-  llmModelInputEl?.addEventListener("input", markLlmDirty);
-  llmKeyInputEl?.addEventListener("input", markLlmDirty);
+  let llmTestSeq = 0;
+  let llmInFlightToken = 0;
 
   const setLlmTestStatus = (mode, text, title = "") => {
     if (!llmTestStatusEl) return;
@@ -2634,11 +2775,37 @@ export function initSettingsView(container, ctx) {
     llmTestStatusEl.className = `llm-test-status ${mode ? `is-${mode}` : ""}`.trim();
   };
 
+  const invalidateLlmTest = () => {
+    llmTestSeq += 1;
+    llmInFlightToken = 0;
+    setLlmTestStatus("", "");
+    if (llmTestBtn) llmTestBtn.disabled = false;
+  };
+
+  const markLlmDirty = () => {
+    markSectionDirty("llm");
+    invalidateLlmTest();
+    _syncApiKeyPlaceholder("llm");
+    if (_needsNewKeyForChangedUrl("llm", llmUrlInputEl?.value, llmKeyInputEl?.value)) {
+      setLlmTestStatus("err", "接口地址已更改，请重新填写 API Key 或先点击「清除 Key」");
+    }
+  };
+  llmUrlInputEl?.addEventListener("input", markLlmDirty);
+  llmModelInputEl?.addEventListener("input", markLlmDirty);
+  llmKeyInputEl?.addEventListener("input", markLlmDirty);
+
   llmSaveBtn.addEventListener("click", async () => {
     const baseUrl = String(container.querySelector("#set-llm-base-url").value || "").trim();
     const model = String(container.querySelector("#set-llm-model").value || "").trim();
     const apiKeyInput = container.querySelector("#set-llm-api-key");
     const apiKey = String(apiKeyInput.value || "").trim();
+    if (_needsNewKeyForChangedUrl("llm", baseUrl, apiKey)) {
+      const warnMsg = "LLM 接口地址已更改，出于安全原因不会沿用旧密钥；请为新地址重新填写 API Key，或先点击「清除 Key」清空旧密钥";
+      setLlmTestStatus("err", "接口地址已更改，请重新填写 API Key 或先点击「清除 Key」", warnMsg);
+      toast.warn(warnMsg, 4800);
+      apiKeyInput?.focus();
+      return;
+    }
     const patch = {
       llm_base_url: baseUrl,
       llm_model: model,
@@ -2658,7 +2825,7 @@ export function initSettingsView(container, ctx) {
         if (formState.llm.editSeq === submitSeq && formState.llm.inFlight === 0) {
           apiKeyInput.value = "";
         }
-        setLlmTestStatus("", "");
+        invalidateLlmTest();
       }
     } finally {
       llmSaveBtn.disabled = false;
@@ -2689,7 +2856,7 @@ export function initSettingsView(container, ctx) {
             markSectionSaved("llm", submitSeq);
           }
         }
-        setLlmTestStatus("", "");
+        invalidateLlmTest();
         toast.success("已清除保存的 API Key", 2000);
         return true;
       } catch {
@@ -2700,18 +2867,42 @@ export function initSettingsView(container, ctx) {
   });
 
   llmTestBtn.addEventListener("click", async () => {
-    const baseUrl = String(container.querySelector("#set-llm-base-url").value || "").trim();
-    const model = String(container.querySelector("#set-llm-model").value || "").trim();
-    const apiKey = String(container.querySelector("#set-llm-api-key").value || "").trim();
-    const payload = {};
-    if (baseUrl) payload.base_url = baseUrl;
-    if (model) payload.model = model;
+    const baseUrl = String(llmUrlInputEl?.value || "").trim();
+    const model = String(llmModelInputEl?.value || "").trim();
+    const apiKey = String(llmKeyInputEl?.value || "").trim();
+    if (!baseUrl || !model) {
+      const warnMsg =
+        !baseUrl && !model
+          ? "请先填写 LLM 接口地址与模型名称"
+          : !baseUrl
+          ? "请先填写 LLM 接口地址"
+          : "请先填写 LLM 模型名称";
+      setLlmTestStatus("err", warnMsg);
+      toast.warn(warnMsg, 3200);
+      (!baseUrl ? llmUrlInputEl : llmModelInputEl)?.focus();
+      return;
+    }
+    if (_needsNewKeyForChangedUrl("llm", baseUrl, apiKey)) {
+      const warnMsg = "LLM 接口地址已更改，出于安全原因不会把旧密钥发送到新地址；请重新填写新接口的 API Key，或先点击「清除 Key」";
+      setLlmTestStatus("err", "接口地址已更改，请重新填写 API Key 或先点击「清除 Key」", warnMsg);
+      toast.warn(warnMsg, 4800);
+      llmKeyInputEl?.focus();
+      return;
+    }
+    const payload = {
+      base_url: baseUrl,
+      model,
+    };
     if (apiKey) payload.api_key = apiKey;
 
+    const testSeq = ++llmTestSeq;
+    llmInFlightToken = testSeq;
+    const editSeqAtStart = formState.llm.editSeq;
     llmTestBtn.disabled = true;
     setLlmTestStatus("loading", "正在测试连接…");
     try {
       const res = await api.post("/api/llm/test", payload);
+      if (testSeq !== llmTestSeq || formState.llm.editSeq !== editSeqAtStart) return;
       if (res && res.ok !== false) {
         const ms = Math.round(Number(res.latency_ms || 0));
         const modelLabel = res.model ? ` · ${res.model}` : "";
@@ -2724,10 +2915,14 @@ export function initSettingsView(container, ctx) {
         toast.error(`LLM 测试失败：${reason}`);
       }
     } catch (err) {
+      if (testSeq !== llmTestSeq || formState.llm.editSeq !== editSeqAtStart) return;
       setLlmTestStatus("err", `连接失败：${err.message}`);
       toast.error(`LLM 测试失败：${err.message}`);
     } finally {
-      llmTestBtn.disabled = false;
+      if (llmInFlightToken === testSeq) {
+        llmInFlightToken = 0;
+        llmTestBtn.disabled = false;
+      }
     }
   });
 
@@ -3014,6 +3209,7 @@ export function openRuntimeSwitchModal(ctx) {
 
       const attachProgressListener = (relaunchOnFinish) => {
         const handleRuntimeProgress = (ev, { skipRefresh = false } = {}) => {
+          _syncBootstrapTaskSnapshot(store, "runtime_progress", ev);
           if (closed || !switching) return;
           progWrap?.classList.remove("is-hidden", "is-error");
           const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
@@ -3149,6 +3345,14 @@ export function openRuntimeSwitchModal(ctx) {
         if (fillEl) fillEl.style.width = `${pct}%`;
         attachProgressListener(Boolean(relaunchChk?.checked));
         reconciler?.markStarted();
+        const mountProbeSeq =
+          typeof getBootstrapProbeSeq === "function" ? getBootstrapProbeSeq()?.current ?? 0 : 0;
+        queueMicrotask(() => {
+          if (closed || !switching || !reconciler) return;
+          const seqInfo = typeof getBootstrapProbeSeq === "function" ? getBootstrapProbeSeq() : null;
+          if (seqInfo && (seqInfo.reconciling || seqInfo.current > mountProbeSeq)) return;
+          reconciler.verifyNow?.();
+        });
       }
     },
     onClose: () => {
@@ -3498,6 +3702,7 @@ export async function openUpdaterModal(ctx) {
         };
 
         const handleUpdateProgress = (ev, { skipRefresh = false } = {}) => {
+          _syncBootstrapTaskSnapshot(store, "update_progress", ev);
           if (closed || !applying) return;
           const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
           if (msgEl && ev.message) msgEl.textContent = ev.message;

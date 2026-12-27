@@ -30,6 +30,7 @@ DEFAULT_CHANGELOG = [
     "终审加固：修复审听快速切句保存/SSE 重连/跨角色改归时的自动 STT 并发覆盖与挂起残留、批量补跑 STT 漏走生效音频、3-10s 智能切拼重名覆写与降级漏检、多角色分集字幕作用域失真、segments-only 静音探测误报、无母带内缩钳位及打包版自动 STT 免 PyTorch 进程内快速切片。",
     "全面工程与数据安全加固：修复打包冻结版自动 STT 导入缺失、长静音误判与 UVR 异常导出原混音、容器音画偏移同步、多音轨声纹隔离、远端 ASR 鉴权/全批失败静默跳过、断点续跑指纹/残留清理/原子归档及多集重整保护；补齐桌面导出防覆写、受管种子保护、两阶段可逆撤销、剪除红区投影、partial 纠偏、3-10s 空文本隔离与无词时间戳保底、批次级并发锁、热更新元数据事务与大小写改名回滚，以及前端状态机并发防线与永久自动化回归门禁。",
     "NextGen 声纹提取一致性加固：修复已确认他人微窗负证据归零、四视图竞争簇被重并回目标家族、非目标选种混入含目标回合、原轨救回标记丢失、场景几何自身竞争簇偏置、主导冲突残留及 16kHz 采样点精确缓存对齐，并补齐零参考发现双轨重叠/歌声扣除。",
+    "极简审听界面与全仓可靠性升级：移除冗余中框与多余按键，支持左侧列表双击原地编辑台词、波形左键定位时间指示器后鼠标中键按播放头切分，顶部「识别字幕」支持单击本句 / Alt+单击补缺词 / Alt+Shift+单击强制重识；同步修复接口换址旧密钥隔离、本地短占位 Key 误杀、Windows Whisper 软链卸载、清洗 SRT 切拼过滤同步、多批合并零散人物防误信、空标注撤销保留推荐种子、关窗刷盘防丢标注及双仓多音轨/字幕正字/断点同步等全链路问题。",
 ]
 
 
@@ -89,7 +90,7 @@ def generate(
             "sha256": sha256_file(zip_path),
             "size": zip_path.stat().st_size,
         }
-    raw_base = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
+    raw_base = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{release_tag}"
     tracked = git_tracked_set()
 
     with zipfile.ZipFile(patch_zip, "r") as pz:
@@ -124,6 +125,8 @@ def generate(
                 entry["url"] = direct_asset_urls[name]
             elif name in tracked:
                 entry["url"] = f"{raw_base}/{name}"
+            elif name not in patch_members:
+                entry.update(in_full_archive=True, url="")
             files_map[name] = entry
 
     exe_sha = sha256_file(exe_file)
@@ -152,6 +155,11 @@ def generate(
             "size": patch_zip.stat().st_size,
         },
         "resource_archive": {
+            "url": f"{release_base}/VoiceExtractor_resources.zip",
+            "sha256": res_sha,
+            "size": resources_zip.stat().st_size,
+        },
+        "full_archive": {
             "url": f"{release_base}/VoiceExtractor_resources.zip",
             "sha256": res_sha,
             "size": resources_zip.stat().st_size,

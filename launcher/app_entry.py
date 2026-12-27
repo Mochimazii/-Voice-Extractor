@@ -5,7 +5,6 @@ import hashlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
-import json
 from pathlib import Path
 import sys
 
@@ -50,6 +49,8 @@ def _sha256(path: Path) -> str:
 
 
 def _activate_hot_updated_launcher(install_root: Path, builtin_build: int) -> bool:
+    from launcher.app_updater import load_update_state
+
     resource = install_root / "resource"
     state_file = resource / "update_state.json"
     desktop_py = resource / "launcher" / "voice_extractor_desktop.py"
@@ -57,7 +58,7 @@ def _activate_hot_updated_launcher(install_root: Path, builtin_build: int) -> bo
         return False
     verified_rels: set[str] = set()
     try:
-        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state = load_update_state(install_root)
         state_build = int(state.get("build") or 0)
         if state_build <= builtin_build:
             return False
@@ -95,6 +96,10 @@ def boot() -> int:
         cleanup_old_exe_backups(install_root)
         apply_pending_exe_if_ready(install_root)
         _activate_hot_updated_launcher(install_root, APP_BUILD)
+    else:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
 
     from launcher.voice_extractor_desktop import main
 

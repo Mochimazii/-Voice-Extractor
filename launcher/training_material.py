@@ -11,6 +11,7 @@ import statistics
 from pathlib import Path
 from extractor.languages import normalize_stt_language
 from extractor.model_store import reference_key
+from launcher.audio_export import stt_edit_signature
 import subprocess
 import sys
 import unicodedata
@@ -131,10 +132,10 @@ def prepare_training_audio(source: Path, destination: Path, *, fade_ms: float = 
     try:
         import numpy as np
         import soundfile as sf
-    except (ImportError, OSError):
+        samples, rate = sf.read(str(source), dtype='float64', always_2d=True)
+    except (ImportError, OSError, RuntimeError, wave.Error):
         return _prepare_pcm_audio(source, destination, fade_ms, pad_ms)
 
-    samples, rate = sf.read(str(source), dtype='float64', always_2d=True)
     if not len(samples) or not np.isfinite(samples).all():
         raise ValueError('训练音频为空或包含非有限采样值')
     if fade_ms > 0:
@@ -148,8 +149,16 @@ def prepare_training_audio(source: Path, destination: Path, *, fade_ms: float = 
     return len(samples) / rate
 
 
-def export_language(row, fallback='JA'):
-    for value in (row.get('language'), row.get('language_code'), fallback):
+def edited_language(review):
+    if review and review.get('language_sig') and review['language_sig'] == stt_edit_signature(review):
+        return review.get('language')
+    return None
+
+
+def export_language(row, fallback='JA', review=None):
+    for value in (edited_language(review), row.get('language'), row.get('language_code'), fallback):
+        if not value:
+            continue
         if any(char in str(value) for char in '|\r\n'):
             raise ValueError('语言代码无效')
         try:
@@ -862,7 +871,7 @@ def review_candidate(row: dict) -> bool:
     if not isinstance(diagnostics, dict):
         diagnostics = {}
     return bool(row.get('audio_file') and (row.get('accepted') or row.get('speaker_kind') == 'remaining'
-                or diagnostics.get('cluster_removed')
+                or diagnostics.get('cluster_removed') or diagnostics.get('review_only')
                 or diagnostics.get('cluster_tier') == 'B' or diagnostics.get('remaining_sentence_export') is True))
 
 
@@ -999,9 +1008,10 @@ def _clean_boundary_adjust(value) -> dict | None:
 def clean_reviews(reviews: dict) -> dict:
     if not isinstance(reviews, dict):
         raise ValueError('标注格式无效')
-    fields = {"ordinal", "filename", "label", "partial_start", "partial_end",
+    fields = {"ordinal", "filename", "audio_rel", "label", "partial_start", "partial_end",
               "partial_text", "partial_intervals", "partial_texts", "notes",
-              "revised_text", "boundary_adjust", "trim"}
+              "revised_text", "boundary_adjust", "trim", "language", "language_sig",
+              "stt_edit_sig", "boundary_stt_auto", "partial_stt_auto"}
     cleaned = {}
     for key, item in reviews.items():
         if not isinstance(item, dict):
@@ -1076,7 +1086,8 @@ def write_material(archive: zipfile.ZipFile, batch_dir: Path, manifest: dict, re
             text = training_text(row, review)
             archive.writestr(str(Path(name).with_suffix('.txt')).replace('\\', '/'), text)
             if review.get('label') == 'correct':
-                records.append({'path': name, 'text': text, 'duration_seconds': duration, 'language': export_language(row, language)})
+                records.append({'path': name, 'text': text, 'duration_seconds': duration,
+                                'language': export_language(row, language, review)})
             items.append({'ordinal': ordinal, 'filename': clip.name, 'audio': name,
                           'sha256': digest(prepared), 'bytes': prepared.stat().st_size,
                           'context': directories[directory], 'start': row.get('start'), 'end': row.get('end'),
@@ -1107,7 +1118,7 @@ def write_material(archive: zipfile.ZipFile, batch_dir: Path, manifest: dict, re
                         with wave.open(str(piece_path), 'rb') as wav:
                             duration = wav.getnframes() / wav.getframerate()
                         records.append({'path': entry_name, 'text': piece_text,
-                                        'duration_seconds': duration, 'language': export_language(row, language)})
+                                        'duration_seconds': duration, 'language': export_language(row, language, review)})
                     items.append({'ordinal': ordinal, 'filename': piece_path.name,
                                   'audio': entry_name, 'sha256': digest(piece_path),
                                   'bytes': piece_path.stat().st_size,

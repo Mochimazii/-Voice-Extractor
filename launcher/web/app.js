@@ -152,6 +152,17 @@ async function _request(method, path, body) {
     const msg = (payload && payload.error) || `请求失败 (${res.status})`;
     const err = new Error(msg);
     err.status = res.status;
+    if (payload && typeof payload === "object") {
+      const code =
+        typeof payload.code === "string" && payload.code
+          ? payload.code
+          : payload.data && typeof payload.data === "object" && typeof payload.data.code === "string" && payload.data.code
+          ? payload.data.code
+          : "";
+      if (code) err.code = code;
+      if (payload.data !== undefined) err.data = payload.data;
+      err.payload = payload;
+    }
     throw err;
   }
   return payload.data;
@@ -575,6 +586,7 @@ class EventBus {
     this._retryTimer = null;
     this._closing = false;
     this._hasConnectedOnce = false;
+    this._hadConnectError = false;
   }
 
   on(eventName, fn) {
@@ -616,8 +628,9 @@ class EventBus {
 
     es.onopen = () => {
       if (this._es !== es) return;
-      const reconnect = this._hasConnectedOnce;
+      const reconnect = this._hasConnectedOnce || this._hadConnectError;
       this._hasConnectedOnce = true;
+      this._hadConnectError = false;
       this._retryDelay = 1000;
       _setConnectionStatus("online", "本地服务就绪");
       this.emit("sse:open", { reconnect });
@@ -643,6 +656,7 @@ class EventBus {
 
     es.onerror = () => {
       if (this._closing || this._es !== es) return;
+      this._hadConnectError = true;
       _setConnectionStatus("offline", "重连中…");
       try {
         es.close();
@@ -1031,10 +1045,18 @@ export function applyAppearance(settings = store.settings) {
   );
 }
 
+let _settingsWriteChain = Promise.resolve();
+let _settingsWriteSeq = 0;
+const _settingsFieldWriteSeq = new Map();
+const _settingsConfirmedValues = new Map();
+
 export function syncSettings(saved) {
   if (!saved || typeof saved !== "object") return store.settings;
   const prevTheme = document.documentElement.getAttribute("data-theme") || store.settings.theme;
   store.settings = { ...store.settings, ...saved };
+  for (const [k, v] of Object.entries(saved)) {
+    _settingsConfirmedValues.set(k, v);
+  }
   applyAppearance(store.settings);
   const nextTheme = document.documentElement.getAttribute("data-theme") || store.settings.theme;
   if (nextTheme !== prevTheme) {
@@ -1044,19 +1066,47 @@ export function syncSettings(saved) {
   return store.settings;
 }
 
-export async function updateSettings(patch, { silent = false } = {}) {
-  const prev = { ...store.settings };
-  const optimistic = { ...store.settings, ...patch };
-  applyAppearance(optimistic);
-  try {
-    const saved = await api.post("/api/settings", patch);
-    return syncSettings(saved);
-  } catch (err) {
-    store.settings = prev;
-    applyAppearance(prev);
-    if (!silent) toast.error(`保存设置失败：${err.message}`);
-    throw err;
+export function updateSettings(patch, { silent = false } = {}) {
+  const safePatch = patch && typeof patch === "object" && !Array.isArray(patch) ? { ...patch } : {};
+  const keys = Object.keys(safePatch);
+  const seq = ++_settingsWriteSeq;
+  const fallbackByKey = {};
+  for (const k of keys) {
+    if (!_settingsConfirmedValues.has(k) && Object.prototype.hasOwnProperty.call(store.settings, k)) {
+      _settingsConfirmedValues.set(k, store.settings[k]);
+    }
+    fallbackByKey[k] = _settingsConfirmedValues.has(k) ? _settingsConfirmedValues.get(k) : store.settings[k];
+    _settingsFieldWriteSeq.set(k, seq);
   }
+  applyAppearance({ ...store.settings, ...safePatch });
+
+  const run = async () => {
+    try {
+      const saved = await api.post("/api/settings", safePatch);
+      return syncSettings(saved && typeof saved === "object" ? saved : safePatch);
+    } catch (err) {
+      const rolledBack = { ...store.settings };
+      let changed = false;
+      for (const k of keys) {
+        if (_settingsFieldWriteSeq.get(k) === seq) {
+          rolledBack[k] = _settingsConfirmedValues.has(k)
+            ? _settingsConfirmedValues.get(k)
+            : fallbackByKey[k];
+          changed = true;
+        }
+      }
+      if (changed) {
+        store.settings = rolledBack;
+      }
+      applyAppearance(store.settings);
+      if (!silent) toast.error(`保存设置失败：${err.message}`);
+      throw err;
+    }
+  };
+
+  const task = _settingsWriteChain.catch(() => {}).then(run);
+  _settingsWriteChain = task;
+  return task;
 }
 
 export function switchView(viewName, options = {}) {
@@ -1820,6 +1870,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
             };
 
             const handleBootstrapProgress = async (ev, { skipRefresh = false } = {}) => {
+              _syncBootstrapTaskSnapshot("bootstrap_progress", ev, store);
               if (closed || !installing) return;
               const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
               if (msgEl && ev.message) msgEl.textContent = ev.message;
@@ -2267,6 +2318,7 @@ export function openInstallModal(installSpec = null, { onInstalled, _restoreSele
         };
 
         const handleBootstrapProgress = async (ev, { skipRefresh = false } = {}) => {
+          _syncBootstrapTaskSnapshot("bootstrap_progress", ev, store);
           if (closed || !installing) return;
           const pct = Math.max(0, Math.min(100, Math.round((Number(ev.progress) || 0) * 100)));
           if (msgEl && ev.message) msgEl.textContent = ev.message;
@@ -2568,6 +2620,9 @@ export async function refreshBootstrap(opts = {}) {
     store.settings = { ...store.settings, ...data.settings };
     if (store.settings.use_diarization === false) {
       store.settings.use_target_extract = false;
+    }
+    for (const [k, v] of Object.entries(store.settings)) {
+      _settingsConfirmedValues.set(k, v);
     }
     applyAppearance(store.settings);
   }
@@ -3005,7 +3060,26 @@ let _setupReconnectTimer = null;
 let _setupReconnectRetryIdx = 0;
 
 function _getBootstrapProbeSeq() {
-  return { current: _bootstrapProbeSeq, lastReconciled: _lastReconcileProbeSeq };
+  return { current: _bootstrapProbeSeq, lastReconciled: _lastReconcileProbeSeq, reconciling: _bootstrapReconciling };
+}
+
+function _syncBootstrapTaskSnapshot(taskKey, ev, targetStore = store) {
+  if (!taskKey || !ev || typeof ev !== "object") return;
+  if (ev.status !== "complete" && ev.status !== "error") return;
+  const boot = targetStore?.bootstrap;
+  if (!boot || typeof boot !== "object") return;
+  if (!boot.tasks || typeof boot.tasks !== "object") {
+    boot.tasks = {};
+  }
+  const prev =
+    boot.tasks[taskKey] && typeof boot.tasks[taskKey] === "object" ? boot.tasks[taskKey] : {};
+  const next = { ...prev, ...ev, status: ev.status };
+  if (ev.status === "complete") {
+    delete next.error;
+  } else if (ev.status === "error") {
+    delete next.result;
+  }
+  boot.tasks[taskKey] = next;
 }
 
 function _clearSetupReconnectTimer() {
@@ -3053,6 +3127,11 @@ function _wireBootstrapReconnect() {
     if (ev?.reconnect !== true) return;
     _probeBootstrapOnReconnect();
   });
+  for (const taskKey of ["runtime_progress", "bootstrap_progress", "update_progress"]) {
+    bus.on(taskKey, (ev) => {
+      _syncBootstrapTaskSnapshot(taskKey, ev, store);
+    });
+  }
   bus.on("bootstrap_progress", (ev) => {
     if (store.activeView !== "setup") return;
     if (ev?.status === "running" || ev?.status === "complete" || ev?.status === "error") {
@@ -3060,6 +3139,21 @@ function _wireBootstrapReconnect() {
     }
   });
 }
+
+window.__veStartCloseFlush = (token) => {
+  const pyApi = window.pywebview?.api;
+  const flush = store.controllers.review?.flushBeforeClose;
+  if (typeof pyApi?.finish_close_flush !== "function" || typeof flush !== "function") {
+    return false;
+  }
+  Promise.resolve()
+    .then(() => flush())
+    .then(
+      (ok) => Promise.resolve(pyApi.finish_close_flush(token, Boolean(ok))).catch(() => {}),
+      () => Promise.resolve(pyApi.finish_close_flush(token, false)).catch(() => {})
+    );
+  return true;
+};
 
 async function boot() {
   applyAppearance(store.settings);

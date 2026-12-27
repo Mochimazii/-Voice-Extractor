@@ -16,15 +16,29 @@ import sys
 import wave
 
 from extractor.recall import MIN_TARGET_SECONDS
-from launcher.media_probe import resolve_ffprobe, win_cli_path
+from launcher.media_probe import probe_media_streams, resolve_ffprobe, win_cli_path
+
+MIN_EDIT_SECONDS = 0.20
 
 
-def validate_export_destination(destination: Path, batches) -> None:
+def validate_export_destination(destination: Path, batches, *, folder=False, work_root=None) -> None:
     target = Path(destination).resolve()
+    work_root = work_root or os.environ.get("VOICE_EXTRACT_WORK_ROOT")
+
+    def check_work(path):
+        if target.is_relative_to(Path(path).resolve()):
+            raise ValueError("导出目标不能位于程序 work 缓存目录，请另选输出路径")
+
+    if work_root:
+        check_work(work_root)
     for batch in batches:
         source = Path(batch).resolve()
+        if not work_root and source.parent.name.casefold() == "output":
+            check_work(source.parent.parent / "work")
         if target.is_relative_to(source) or source.is_relative_to(target):
             raise ValueError(f"导出目录不能与输入批次「{source.name}」相同或互相包含，请另选输出路径")
+    if folder and target.exists() and (not target.is_dir() or next(target.iterdir(), None) is not None):
+        raise ValueError("目标导出文件夹非空，请选择空目录或新目录以避免混入旧文件")
 
 
 def _fast_pcm_write_sequence(source: Path, destination: Path, intervals: list) -> float | None:
@@ -118,18 +132,29 @@ def _video_offset(source: Path, ffprobe: Path, mtime_ns: int, size: int) -> floa
         return 0.0
     container = data.get("format") or {}
     rel = round(float(video["start_time"]) - float(container.get("start_time") or 0.0), 6)
-    return rel if 0.05 < rel < 60.0 else 0.0
+    return rel if math.isfinite(rel) and rel > 0.05 else 0.0
 
 
-def _decode_pcm(source, destination, *, start=0.0, end=None, rate=None):
-    args = [str(_resolve_ffmpeg()), "-nostdin", "-v", "error", "-y", "-ss", str(start), "-i", win_cli_path(source),
-            "-map", "0:a:0", "-c:a", "pcm_s16le"]
+def _pcm_wav_options(source, ffprobe=None, rate=None):
+    # FFmpeg writes WAVE_FORMAT_EXTENSIBLE for surround or high-rate PCM.
+    streams = probe_media_streams(Path(source), ffprobe_path=ffprobe)["audio"]
+    track = streams[0] if streams else {}
+    channels = min(2, track.get("channels") or 1)
+    args = ["-c:a", "pcm_s16le", "-ac", str(channels)]
+    if rate or not track.get("sample_rate") or track["sample_rate"] > 48000:
+        args.extend(("-ar", str(rate or 48000)))
+    return args
+
+
+def _decode_pcm(source, destination, *, start=0.0, end=None, rate=None, ffmpeg_path=None):
+    ffmpeg = _resolve_ffmpeg(ffmpeg_path)
+    ffprobe = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
+    args = [str(ffmpeg), "-nostdin", "-v", "error", "-y", "-ss", str(start), "-i", win_cli_path(source),
+            "-map", "0:a:0", *_pcm_wav_options(source, ffprobe, rate)]
     if end is not None:
         if not math.isfinite(end - start) or end <= start:
             raise ValueError("无效的音频裁切范围")
         args.extend(("-t", str(end - start)))
-    if rate:
-        args.extend(("-ar", str(rate)))
     result = subprocess.run([*args, win_cli_path(destination)], capture_output=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
@@ -204,6 +229,44 @@ def boundary_offsets(adjustment):
     return delta("left_delta"), delta("right_delta")
 
 
+def _edit_intervals(review):
+    intervals = review.get("partial_intervals")
+    if not intervals and review.get("partial_end") is not None:
+        intervals = [(review.get("partial_start") or 0.0, review["partial_end"])]
+    return intervals
+
+
+def stt_edit_signature(review: dict) -> str:
+    def json_seconds(rounded):
+        # Match JSON.stringify for whole seconds, including negative zero.
+        return int(rounded) if rounded.is_integer() else rounded
+
+    partial = review.get("label") == "partial"
+    left, right = map(json_seconds, boundary_offsets(review.get("boundary_adjust")))
+    if not (partial or left or right):
+        return ""
+    intervals = _edit_intervals(review) if partial else ()
+    if not isinstance(intervals, (list, tuple)):
+        intervals = ()
+    pairs = []
+    for interval in intervals:
+        if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+            continue
+        if any(isinstance(value, bool) for value in interval):
+            continue
+        try:
+            a, b = map(float, interval)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(a) and math.isfinite(b)):
+            continue
+        a, b = json_seconds(round(a, 4)), json_seconds(round(b, 4))
+        if b > a:
+            pairs.append([a, b])
+    pairs.sort()
+    return json.dumps((partial, left, right, pairs), separators=(",", ":"))
+
+
 def _partial_keeps_orig(orig_lo: float, orig_hi: float,
                         raw_bad: list[tuple[float, float]]) -> list[tuple[float, float]]:
     """Subtract sorted, merged exclusions on the original sentence timeline, including extensions."""
@@ -259,23 +322,22 @@ def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Pa
         source, start, end = stem, max(0.0, base_a + left), base_b + right
         applied_left = start - base_a
     else:
-        clamped_left = max(0.0, left)
-        clamped_end = min(duration, duration + right)
-        if ((clamped_left > 1e-4 or duration - clamped_end > 1e-4)
-                and clamped_end - clamped_left >= MIN_TARGET_SECONDS):
-            source, start, end = orig_audio, clamped_left, clamped_end
-            applied_left = clamped_left
-        else:
-            return original
+        source, start, end = orig_audio, max(0.0, left), min(duration, duration + right)
+        if start == 0.0 and end == duration:
+            raise ValueError("边界裁切无效或失败：缺少母带，无法向外扩展片段")
+        applied_left = start
 
     clip_fn = native_clip if fast_clip else write_clip
     try:
+        if end - start < MIN_EDIT_SECONDS - 1e-9:
+            raise ValueError(f"调整后不足 {MIN_EDIT_SECONDS:.2f} 秒")
         clip_fn(source, adjusted, start, end, normalize_level=True, sample_rate=sample_rate)
         # The requested right edge may extend beyond the end of the stem.
         _, actual_duration = _audio_identity(adjusted, end - start)
-    except (OSError, ValueError, RuntimeError) as exc:
-        logging.getLogger(__name__).warning("边界裁切失败，使用原片段 %s：%s", orig_audio, exc)
-        return original
+        if actual_duration < MIN_EDIT_SECONDS:
+            raise ValueError(f"实际音频不足 {MIN_EDIT_SECONDS:.2f} 秒")
+    except Exception as exc:
+        raise ValueError(f"边界裁切无效或失败：{exc}") from exc
     applied_right = (applied_left + actual_duration) - duration
     return adjusted, actual_duration, applied_left, applied_right
 
@@ -283,6 +345,16 @@ def _effective_audio_source(batch: Path, row: dict, review: dict, orig_audio: Pa
 def native_clip(source, destination, start, end, **options):
     """Clip with wave or FFmpeg without starting a Python worker."""
     return _native_clip(source, destination, start, end, options)
+
+
+def _decoded_sequence(source, destination, intervals):
+    with tempfile.TemporaryDirectory(prefix="voice_audition_") as temp:
+        decoded = Path(temp) / "decoded.wav"
+        _decode_pcm(source, decoded)
+        duration = _fast_pcm_write_sequence(decoded, Path(destination), intervals)
+        if duration is None:
+            raise ValueError("解码后的音频不是可裁切的 PCM WAV")
+        return duration
 
 
 def write_sequence(source, destination, intervals):
@@ -296,13 +368,7 @@ def write_sequence(source, destination, intervals):
 
         python, resource, env, preamble = resolve_frozen_python()
         if not python.is_file():
-            with tempfile.TemporaryDirectory(prefix="voice_audition_") as temp:
-                decoded = Path(temp) / "decoded.wav"
-                _decode_pcm(source, decoded)
-                duration = _fast_pcm_write_sequence(decoded, Path(destination), intervals)
-                if duration is None:
-                    raise ValueError("解码后的音频不是可裁切的 PCM WAV")
-                return duration
+            return _decoded_sequence(source, destination, intervals)
         script = (
             preamble
             + "import json,sys; from launcher.audio_export import write_sequence; "
@@ -323,10 +389,12 @@ def write_sequence(source, destination, intervals):
         if result.returncode:
             raise RuntimeError("保留段试听准备失败：" + (result.stderr or result.stdout)[-1000:])
         return float(result.stdout.strip().splitlines()[-1])
-    import numpy as np
-    import soundfile as sf
-
-    samples, rate = sf.read(source, always_2d=True)
+    try:
+        import numpy as np
+        import soundfile as sf
+        samples, rate = sf.read(source, always_2d=True)
+    except (ImportError, OSError, RuntimeError, wave.Error):
+        return _decoded_sequence(source, destination, intervals)
     pieces = [samples[round(a * rate) : round(b * rate)] for a, b in intervals]
     silence = np.zeros((round(0.15 * rate), samples.shape[1]))
     audio = np.concatenate([part for i, piece in enumerate(pieces) for part in ((silence, piece) if i else (piece,))])
@@ -384,6 +452,16 @@ def prepare_playback_wav(
     spd = max(0.5, min(2.0, float(speed or 1.0)))
     st = max(0.0, float(start or 0.0))
 
+    try:
+        return _playback_pcm(src_path, dst_path, st, end, spd, ffmpeg_path)
+    except (wave.Error, EOFError):
+        with tempfile.TemporaryDirectory(prefix="voice_playback_") as temp:
+            decoded = Path(temp) / "decoded.wav"
+            _decode_pcm(src_path, decoded, start=st, end=end, ffmpeg_path=ffmpeg_path)
+            return _playback_pcm(decoded, dst_path, 0., None, spd, ffmpeg_path)
+
+
+def _playback_pcm(src_path, dst_path, st, end, spd, ffmpeg_path):
     with wave.open(str(src_path), "rb") as src:
         rate = src.getframerate()
         n_frames = src.getnframes()

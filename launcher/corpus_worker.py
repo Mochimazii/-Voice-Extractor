@@ -11,6 +11,7 @@ import sys
 import threading
 import wave
 
+from launcher.media_probe import resolve_ffprobe, win_cli_path
 from launcher.training_material import LABELS, reviewable
 
 
@@ -33,6 +34,29 @@ def load_batch_manifest(batch: Path, fallback: dict | None = None) -> dict:
     return wav_batch_manifest(batch)
 
 
+def _wav_duration(wav: Path) -> float:
+    try:
+        with wave.open(str(wav), "rb") as sound:
+            if sound.getframerate() > 0 and sound.getnframes() > 0:
+                return sound.getnframes() / sound.getframerate()
+    except (OSError, EOFError, wave.Error):
+        pass  # Python 3.9 wave does not decode IEEE float or WAVE_FORMAT_EXTENSIBLE.
+    bundled = Path(sys.executable).parent / "resource/tools/ffprobe.exe" if getattr(sys, "frozen", False) else None
+    try:
+        result = subprocess.run(
+            [str(resolve_ffprobe(bundled)), "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", win_cli_path(wav)],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        duration = float(result.stdout)
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("时长无效")
+        return duration
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError(f"无法读取 WAV 时长：{wav.name}（{exc}）") from exc
+
+
 def wav_batch_manifest(batch: Path) -> dict:
     wavs = sorted(Path(batch).glob("*.wav"), key=lambda p: p.name)
     if not wavs:
@@ -40,19 +64,12 @@ def wav_batch_manifest(batch: Path) -> dict:
     sentences = []
     for wav in wavs:
         text = audio_sidecar_text(wav)
-        duration = 0.0
-        try:
-            with wave.open(str(wav), "rb") as sound:
-                rate = sound.getframerate()
-                duration = sound.getnframes() / rate if rate > 0 else 0.0
-        except (OSError, EOFError, wave.Error):
-            pass
         sentences.append(
             {
                 "accepted": True,
                 "audio_file": wav.name,
                 "start": 0.0,
-                "end": duration,
+                "end": _wav_duration(wav),
                 "text": text,
             }
         )
@@ -76,8 +93,18 @@ def _row_speaker(row: dict) -> str:
     return str(row.get("speaker_label") or (row.get("diagnostics") or {}).get("speaker_label") or "").strip()
 
 
-def _review_label(item) -> str:
-    return str(item.get("label") or "") if isinstance(item, dict) else ""
+def _minor_speaker(label, metadata) -> bool:
+    return label == "_minor_speakers" or metadata.get(label, {}).get("kind") == "minor"
+
+
+def _human_reviewed(item) -> bool:
+    return item.get("human_reviewed", not item.get("auto_trusted")) is True
+
+
+def _review_label(item, *, minor=False) -> str:
+    if not isinstance(item, dict) or (minor and not _human_reviewed(item)):
+        return ""
+    return str(item.get("label") or "")
 
 
 def _finite_number(value) -> float | None:
@@ -93,7 +120,7 @@ def summarize_batch_speakers(batch: Path, manifest: dict, reviews: dict, *, rows
     durations = defaultdict(float)
     for ordinal, row, _, _ in rows:
         speaker = _row_speaker(row)
-        decision = _review_label(reviews.get(str(ordinal)))
+        decision = _review_label(reviews.get(str(ordinal)), minor=_minor_speaker(speaker, metadata))
         available[speaker] += 1
         accepted[speaker] += bool(row.get("accepted"))
         reviewed[speaker] += decision in LABELS
@@ -103,25 +130,25 @@ def summarize_batch_speakers(batch: Path, manifest: dict, reviews: dict, *, rows
         durations[speaker] += max(0.0, end - start)
 
     row_labels = set(available) - {""}
-    has_tree = bool(row_labels) and not (len(row_labels) == 1 and not metadata)
+    has_tree = bool(row_labels) and (len(row_labels) > 1 or bool(metadata) or "_minor_speakers" in row_labels)
     speakers = []
     if has_tree:
         def speaker_order(label):
             info = metadata.get(label, {})
             kind = info.get("kind")
-            minor = label == "_minor_speakers" or kind == "minor"
-            rank = 2 if minor else 0 if kind == "target" else 1
+            rank = 2 if _minor_speaker(label, metadata) else 0 if kind == "target" else 1
             duration = _finite_number(info.get("total_duration"))
             return rank, -(duration if duration is not None else durations[label]), label
 
         for label in sorted((row_labels | metadata.keys()) - {"_excluded"}, key=speaker_order):
             has_review = reviewed[label] > 0
+            fallback = not has_review and not _minor_speaker(label, metadata) and accepted[label] > 0
             speakers.append({
                 "speaker_label": label, "kind": str(metadata.get(label, {}).get("kind") or ""),
                 "accepted_count": accepted[label], "reviewable_count": available[label],
                 "reviewed_count": reviewed[label], "exportable_reviewed_count": exportable[label],
-                "has_review": has_review, "trust_main_fallback": not has_review and accepted[label] > 0,
-                "exportable_count": exportable[label] if has_review else accepted[label],
+                "has_review": has_review, "trust_main_fallback": fallback,
+                "exportable_count": accepted[label] if fallback else exportable[label],
             })
 
     reviewed_count = sum(reviewed.values())
@@ -157,8 +184,39 @@ def parse_merge_entry(entry: str | dict) -> tuple[str, list[str]]:
     return entry["batch"], _normalize_speakers(entry.get("speakers", entry.get("speaker_labels")))
 
 
+def validate_review_audio(manifest: dict, reviews: dict) -> None:
+    """A WAV-only directory can be re-sorted independently of its saved ordinals."""
+    rows = manifest.get("sentences") or ()
+    for key, item in reviews.items():
+        if not isinstance(item, dict):
+            continue
+        try:
+            ordinal = int(key)
+        except (TypeError, ValueError):
+            raise ValueError(f"标注序号无效：{key}") from None
+        row = rows[ordinal - 1] if 0 < ordinal <= len(rows) else None
+        relative = str(row.get("audio_file") or "").replace("\\", "/") if isinstance(row, dict) else ""
+        filename = item.get("filename")
+        if (not relative or str(key) != str(ordinal) or str(item.get("ordinal", key)) != str(ordinal)
+                or ("audio_rel" in item and Path(str(item["audio_rel"]).replace("\\", "/")) != Path(relative))
+                or (filename and os.path.normcase(str(filename)) != os.path.normcase(Path(relative).name))):
+            raise ValueError(f"第 {ordinal} 段标注与音频不对应，请刷新批次并核对标注")
+
+
+def validate_annotation_audio(manifest: dict, annotation: dict) -> None:
+    validate_review_audio(manifest, annotation.get("reviews") or {})
+    bindings = annotation.get("seed_audio_rel") or {}
+    overrides = annotation.get("seed_overrides") or {}
+    if not isinstance(bindings, dict) or not isinstance(overrides, dict):
+        raise ValueError("选种音频记录无效")
+    if overrides:
+        validate_review_audio(manifest, {key: {"audio_rel": bindings[key]} if key in bindings else {}
+                                         for key in overrides})
+
+
 def resolve_batch_merge_reviews(batch: Path, manifest: dict, raw_reviews: dict,
                                 selected_speakers: list[str] | None = None) -> tuple[dict, list[str], list[str]]:
+    validate_review_audio(manifest, raw_reviews)
     rows = reviewable(batch, manifest)
     summary = summarize_batch_speakers(batch, manifest, raw_reviews, rows=rows)
     has_tree = summary["has_speaker_tree"]
@@ -166,9 +224,9 @@ def resolve_batch_merge_reviews(batch: Path, manifest: dict, raw_reviews: dict,
     if has_tree and not resolved:
         raise ValueError(f"批次「{batch.name}」为多人物/无参考批次，请展开后明确选择要合并的说话人")
 
+    speaker_meta = {speaker["speaker_label"]: speaker for speaker in summary["speakers"]}
     if resolved:
-        valid = ({speaker["speaker_label"] for speaker in summary["speakers"]} if has_tree else
-                 {_row_speaker(row) for _, row, _, _ in rows})
+        valid = speaker_meta if has_tree else {_row_speaker(row) for _, row, _, _ in rows}
         for label in resolved:
             if label not in valid:
                 raise ValueError(f"批次「{batch.name}」中不存在说话人「{label}」")
@@ -185,23 +243,29 @@ def resolve_batch_merge_reviews(batch: Path, manifest: dict, raw_reviews: dict,
         subject = f"批次「{batch.name}」"
         if has_tree:
             subject += f"的说话人「{label}」"
-        has_review = any(_review_label(raw_reviews.get(str(ordinal))) in LABELS for ordinal, _, _, _ in members)
+        minor = _minor_speaker(label, speaker_meta)
+        has_review = speaker_meta[label]["has_review"] if has_tree else any(
+            _review_label(raw_reviews.get(str(ordinal))) in LABELS for ordinal, _, _, _ in members)
+        fallback = not minor and not has_review
         before = len(effective)
         for ordinal, row, clip, _ in members:
             key = str(ordinal)
             item = raw_reviews.get(key)
-            if has_review:
-                if _review_label(item) in _EXPORTABLE_LABELS:
-                    effective[key] = dict(item)
+            if not fallback:
+                if _review_label(item, minor=minor) in _EXPORTABLE_LABELS:
+                    effective[key] = {**item, "human_reviewed": _human_reviewed(item)}
             elif row.get("accepted"):
                 draft = item if isinstance(item, dict) else {}
-                effective[key] = {**draft, "ordinal": ordinal, "filename": clip.name, "label": "correct"}
+                effective[key] = {**draft, "ordinal": ordinal, "filename": clip.name, "label": "correct",
+                                  "human_reviewed": False}
         if len(effective) == before:
+            if minor:
+                raise ValueError(f"{subject}为零散人物分组，不支持自动信任，请先在单批审听中逐句确认后再合并")
             if has_review:
                 raise ValueError(f"{subject}已复核但没有标为目标或部分混入的可导出片段")
             reason = "没有可信任的主输出片段" if has_tree else "没有可导出的主输出片段"
             raise ValueError(f"{subject}{reason}")
-        if not has_review:
+        if fallback:
             trusted.append(label if has_tree else "__batch__")
     return effective, resolved, trusted
 
@@ -273,7 +337,9 @@ def execute(operation: str, payload: dict) -> dict:
         reviews = payload.get("reviews")
         if not isinstance(reviews, dict):
             from launcher.review_store import read_review
-            reviews = read_review(batch).get("reviews", {})
+            annotation = read_review(batch)
+            validate_annotation_audio(manifest, annotation)
+            reviews = annotation.get("reviews", {})
         destination = Path(payload["destination"])
         options = payload.get("options") or {}
         stats: dict = {}
@@ -308,7 +374,9 @@ def execute(operation: str, payload: dict) -> dict:
             identifier, selected_speakers = parse_merge_entry(entry)
             path = Path(identifier)
             manifest = load_batch_manifest(path)
-            raw_reviews = read_review(path).get("reviews", {})
+            annotation = read_review(path)
+            validate_annotation_audio(manifest, annotation)
+            raw_reviews = annotation.get("reviews", {})
             effective, resolved, trusted = resolve_batch_merge_reviews(path, manifest, raw_reviews, selected_speakers)
             batches.append((path, manifest, effective, {
                 "selected_speakers": resolved, "trusted_main_speakers": trusted,

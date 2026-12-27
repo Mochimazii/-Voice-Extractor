@@ -14,6 +14,7 @@ const _MIN_KEEP_SEC = 0.35;
 const _MIN_DRAG_INTERVAL_SEC = 0.05;
 const _MIN_INTERVAL_SEC = 0.01;
 const _DEFAULT_MAX_PAD = 30.0;
+const _MAX_SLICE_SEC = 120.0;
 
 export function mergeIntervals(intervals, duration = Infinity, { minWidth = _MIN_INTERVAL_SEC } = {}) {
   const minW = Math.max(0, Number(minWidth) || 0);
@@ -509,6 +510,16 @@ export class WaveformDeck {
 
   _bindPointer() {
     this.canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    this.canvas.addEventListener("mousedown", (ev) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+      }
+    });
+    this.canvas.addEventListener("auxclick", (ev) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+      }
+    });
 
     this.canvas.addEventListener("pointermove", (ev) => {
       if (this.duration <= 0) return;
@@ -552,13 +563,16 @@ export class WaveformDeck {
         return;
       }
 
+      if (this._dragPointerId !== null && ev.pointerId !== this._dragPointerId) {
+        return;
+      }
+
       if (
         this._interactionLocked ||
         this._activeDragSeq !== this._dragSeq ||
-        this._activeDragLoadSeq !== this._loadSeq ||
-        (this._dragPointerId !== null && ev.pointerId !== this._dragPointerId)
+        this._activeDragLoadSeq !== this._loadSeq
       ) {
-        this.cancelDrag({ restoreBoundary: false });
+        this.cancelDrag({ restoreBoundary: true });
         return;
       }
 
@@ -618,7 +632,22 @@ export class WaveformDeck {
     });
 
     this.canvas.addEventListener("pointerdown", (ev) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+        if (this.duration <= 0 || this._interactionLocked) return;
+        if (this._dragKind) {
+          this.cancelDrag({ restoreBoundary: true });
+        }
+        this.callbacks.onMiddleSplit?.();
+        return;
+      }
       if (this.duration <= 0 || this._interactionLocked) return;
+      if (this._dragKind && this._dragPointerId !== null && ev.pointerId !== this._dragPointerId) {
+        return;
+      }
+      if (this._dragKind) {
+        this.cancelDrag({ restoreBoundary: true });
+      }
       const { x, y } = this._clientToLocal(ev);
 
       if (ev.button === 2) {
@@ -709,6 +738,13 @@ export class WaveformDeck {
       if (this._interactionLocked || dragSeq !== this._dragSeq || dragLoadSeq !== this._loadSeq) {
         if (kind === "rpending" || (kind === "span_select" && (ev.button === 2 || dragButton === 2))) {
           suppressNextContextMenu();
+        }
+        if (dragLoadSeq === this._loadSeq && (kind === "left" || kind === "right")) {
+          this.leftDelta = this._dragOrigLeft ?? this.leftDelta;
+          this.rightDelta = this._dragOrigRight ?? this.rightDelta;
+          this._hoverHandle = null;
+          this.callbacks.onBoundaryPreview?.(this.leftDelta, this.rightDelta);
+          this._emitTimeUpdate();
         }
         this.render();
         return;
@@ -835,6 +871,11 @@ export class WaveformDeck {
 
     this.canvas.addEventListener("pointerup", finishDrag);
     this.canvas.addEventListener("pointercancel", finishDrag);
+    this.canvas.addEventListener("lostpointercapture", (ev) => {
+      if (this._dragKind && this._dragPointerId !== null && ev.pointerId === this._dragPointerId) {
+        this.cancelDrag({ restoreBoundary: true });
+      }
+    });
     this.canvas.addEventListener("pointerleave", () => {
       this._hoverX = -1;
       if (this.canvas.title) this.canvas.title = "";
@@ -859,7 +900,7 @@ export class WaveformDeck {
     window.addEventListener("blur", this._onWindowBlur);
   }
 
-  cancelDrag({ restoreBoundary = false } = {}) {
+  cancelDrag({ restoreBoundary = true } = {}) {
     this._dragSeq += 1;
     const kind = this._dragKind;
     const pointerId = this._dragPointerId;
@@ -1052,17 +1093,57 @@ export class WaveformDeck {
       const rawEnd = Number(this.context.core_end);
       const cEnd = Number.isFinite(rawEnd) && rawEnd > cStart ? rawEnd : cStart + hintDur;
       const stemDur = Math.max(cEnd, Number(this.context.stem_duration) || cEnd);
+      const coreDur = Math.max(0, Number((cEnd - cStart).toFixed(4)));
+      const maxPadBudget = _MAX_SLICE_SEC - coreDur;
 
-      this.contextActive = true;
-      this.coreStart = cStart;
-      this.coreEnd = cEnd;
-      this.stemDuration = stemDur;
-      this.duration = Math.max(0, Number((cEnd - cStart).toFixed(4)));
-      this.effPadLeft = Number(Math.min(requestedPad, cStart).toFixed(4));
-      this.effPadRight = Number(Math.min(requestedPad, Math.max(0, stemDur - cEnd)).toFixed(4));
+      let padLeft = Math.min(requestedPad, cStart);
+      let padRight = Math.min(requestedPad, Math.max(0, stemDur - cEnd));
+      if (maxPadBudget <= 1e-4) {
+        padLeft = 0;
+        padRight = 0;
+      } else if (padLeft + padRight > maxPadBudget) {
+        const half = maxPadBudget / 2;
+        if (padLeft <= half) {
+          padRight = Math.max(0, maxPadBudget - padLeft);
+        } else if (padRight <= half) {
+          padLeft = Math.max(0, maxPadBudget - padRight);
+        } else {
+          padLeft = half;
+          padRight = maxPadBudget - half;
+        }
+      }
+      padLeft = Math.floor(Math.max(0, padLeft) * 10000) / 10000;
+      padRight = Math.floor(Math.max(0, padRight) * 10000) / 10000;
 
-      winStart = Number(Math.max(0, cStart - this.effPadLeft).toFixed(4));
-      winEnd = Number(Math.min(stemDur, cEnd + this.effPadRight).toFixed(4));
+      winStart = Number(Math.max(0, cStart - padLeft).toFixed(4));
+      winEnd = Number(Math.min(stemDur, cEnd + padRight).toFixed(4));
+      if (winEnd - winStart > _MAX_SLICE_SEC) {
+        winEnd = Number((winStart + _MAX_SLICE_SEC).toFixed(4));
+        padLeft = Math.max(0, Number((cStart - winStart).toFixed(4)));
+        padRight = Math.max(0, Number((winEnd - cEnd).toFixed(4)));
+      }
+
+      if (
+        winEnd > winStart &&
+        winEnd - winStart <= _MAX_SLICE_SEC &&
+        (padLeft > 1e-4 || padRight > 1e-4)
+      ) {
+        this.contextActive = true;
+        this.coreStart = cStart;
+        this.coreEnd = cEnd;
+        this.stemDuration = stemDur;
+        this.duration = coreDur;
+        this.effPadLeft = padLeft;
+        this.effPadRight = padRight;
+      } else {
+        this.contextActive = false;
+        this.coreStart = 0;
+        this.coreEnd = 0;
+        this.stemDuration = 0;
+        this.effPadLeft = 0;
+        this.effPadRight = 0;
+        this.duration = Math.max(0, Number(durationHint) || coreDur);
+      }
     } else {
       this.contextActive = false;
       this.coreStart = 0;
@@ -1806,7 +1887,9 @@ export class WaveformDeck {
     // 9. 60fps Glowing Amber Playhead Needle (supports negative relative timestamps in left context)
     const showNeedle =
       this.duration > 0 &&
-      (this._playing || this._previewContext || Math.abs(this._playheadSec - effStart) > 0.01);
+      (this._playing ||
+        (Math.abs(this._playheadSec - effStart) > 0.01 &&
+          Math.abs(this._playheadSec - effEnd) > 0.01));
     if (showNeedle) {
       const needleX = Math.round(px) + 0.5;
       ctx.save();

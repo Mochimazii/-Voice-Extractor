@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import uuid
 
 from launcher.desktop_bootstrap import APP_VERSION
 from launcher.studio_backend import HEX_COLOR, _is_light_hex, _relative_luminance
@@ -137,6 +138,54 @@ def _native_dialog(window, kind, title, **options):
     return selection[0] if selection else None
 
 
+def _bind_close_flush(window, shutdown_requested):
+    lock = threading.Lock()
+    ready = False
+    pending = None
+
+    def finish_close_flush(token, ok):
+        with lock:
+            if pending and pending["token"] == token and pending["ok"] is None:
+                pending["ok"] = ok is True
+                pending["done"].set()
+
+    def _flush_and_close(token, done):
+        nonlocal ready, pending
+        started = False
+        try:
+            started = window.evaluate_js(
+                f"window.__veStartCloseFlush ? window.__veStartCloseFlush({json.dumps(token)}) : false")
+            if started:
+                done.wait(timeout=15.0)
+        except Exception:
+            logging.getLogger(__name__).warning("无法请求页面保存挂起的编辑", exc_info=True)
+        with lock:
+            ready = not started or pending["ok"] is True
+            if started and pending["ok"] is None:
+                logging.getLogger(__name__).warning("等待页面保存超时，后台保存尚未完成，已暂缓关闭窗口")
+            pending = None
+            if not ready:
+                return
+        if not shutdown_requested.is_set() and not window.events.closed.is_set():
+            window.destroy()
+
+    def on_closing():
+        nonlocal pending
+        with lock:
+            if ready or shutdown_requested.is_set() or not window.events.loaded.is_set():
+                return None
+            if pending:
+                return False
+            token, done = uuid.uuid4().hex, threading.Event()
+            pending = {"token": token, "done": done, "ok": None}
+        # WinForms runs closing on the GUI thread that WebView2 needs to evaluate JS.
+        threading.Thread(target=_flush_and_close, args=(token, done), name="studio-close-flush", daemon=True).start()
+        return False
+
+    window.expose(finish_close_flush)
+    window.events.closing += on_closing
+
+
 def _run_native_window(server):
     if sys.platform != "win32":
         raise RuntimeError("WebView2 桌面窗口需要 Windows")
@@ -222,6 +271,7 @@ def _run_native_window(server):
         if not window.events.closed.is_set():
             window.destroy()
 
+    _bind_close_flush(window, server.shutdown_requested)
     window.events.initialized += require_edge
     window.events.before_show += attach_window
     window.events.shown += watch_shutdown

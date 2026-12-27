@@ -17,9 +17,10 @@ import sys
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from launcher.app_updater import load_update_state
 from launcher.studio_backend import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, SUBTITLE_SUFFIXES, BusyError, StudioBackend,
-    ResourceNotFoundError, _relative, media_path, pick_files, pick_folder, pick_save_file,
+    ResourceNotFoundError, ReviewConflictError, _relative, media_path, pick_files, pick_folder, pick_save_file,
 )
 
 _TYPES = {
@@ -69,8 +70,9 @@ class _RequestError(Exception):
 
 def default_web_root() -> Path:
     if getattr(sys, "frozen", False):
-        resource_web = Path(sys.executable).resolve().parent / "resource" / "launcher" / "web"
-        if (resource_web / "index.html").is_file():
+        root = Path(sys.executable).resolve().parent
+        resource_web = root / "resource" / "launcher" / "web"
+        if load_update_state(root).get("launcher_hashes") and (resource_web / "index.html").is_file():
             return resource_web
         # A hot-updated copy of this module can live outside the onefile bundle.
         if hasattr(sys, "_MEIPASS"):
@@ -346,7 +348,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if match:
             name, action, speaker_action = match.groups()
             if action == "undo-edit":
-                return backend.undo_batch_edit(name)
+                return backend.undo_batch_edit(name, data["op_id"]) if "op_id" in data else backend.undo_batch_edit(name)
             if action == "llm-correct":
                 return backend.correct_batch_with_llm(name, data)
             if action == "stt":
@@ -374,6 +376,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         self._set_cookie = False
+        error_fields = {"ok": False}
         try:
             url = urlsplit(self.path)
             path, query = unquote(url.path, errors="strict"), parse_qs(url.query)
@@ -426,6 +429,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             status, message = 500, f"缺少运行所需的文件或程序，请检查安装环境：{exc}"
         except PermissionError as exc:
             status, message = 403, str(exc)
+        except ReviewConflictError as exc:
+            status, message = HTTPStatus.CONFLICT, str(exc)
+            error_fields = {"code": "review_conflict", "review_revision": exc.review_revision}
         except BusyError as exc:
             status, message = 409, str(exc)
         except RuntimeError as exc:
@@ -436,7 +442,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             status, message = HTTPStatus.INTERNAL_SERVER_ERROR, str(exc)
         self.close_connection = True
         try:
-            self._json(status, {"ok": False, "error": message}, Connection="close")
+            self._json(status, {"error": message, **error_fields}, Connection="close")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 

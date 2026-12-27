@@ -1,13 +1,18 @@
 """CPU-only tests for the extraction pipeline and its durable checkpoints."""
 
+import argparse
 import ast
 from contextlib import ExitStack
+import csv
+import hashlib
 import importlib.util
 import inspect
 import io
 import json
+import ntpath
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -21,10 +26,10 @@ import zlib
 import numpy as np
 import soundfile as sf
 
-from extractor import asr_backend, subtitles, whisper_vulkan
+from extractor import acoustic_qc, asr_backend, subtitles, whisper_vulkan
 from extractor.nextgen import bootstrap_bank, embedding_cache
 from extractor.stages import s07_export
-from extractor.types import PipelineResult, TimeSpan, new_batch_id
+from extractor.types import CandidateSentence, PipelineResult, TimeSpan, new_batch_id
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,8 +51,9 @@ class Samples(np.ndarray):
     def unfold(self, axis, size, step):
         return np.lib.stride_tricks.sliding_window_view(self, size, axis=axis)[::step].view(Samples)
 
-    def mean(self, dim=None):
-        return self.numpy().mean(axis=dim)
+    def mean(self, dim=None, keepdim=False):
+        result = self.numpy().mean(axis=dim, keepdims=keepdim)
+        return result.view(Samples) if keepdim else result
 
     def isfinite(self):
         return np.isfinite(self)
@@ -58,7 +64,7 @@ class Samples(np.ndarray):
     def detach(self):
         return self
 
-    cpu = float = detach
+    contiguous = cpu = float = detach
 
 
 def setUpModule():
@@ -70,10 +76,11 @@ def setUpModule():
 
     speaker = SimpleNamespace(**{name: unexpected for name in (
         "CAMPlusProfile", "DualSpeakerVerifier", "ExclusionSpeakerProfile", "LocalSpeakerTurnSplitter",
-        "SpeakerBoundary", "SpeakerMatchDecision", "SpeakerMatchProfile", "SpeakerProfile",
+        "SpeakerBoundary", "SpeakerMatchDecision", "SpeakerMatchProfile", "SpeakerProfile", "optional_speaker_call",
+        "wavlm_features",
     )})
     modules = patch.dict(sys.modules, {
-        "torch": SimpleNamespace(Tensor=Samples, maximum=np.maximum),
+        "torch": SimpleNamespace(Tensor=Samples, maximum=np.maximum, sqrt=np.sqrt, from_numpy=lambda a: a.view(Samples)),
         "torchaudio": SimpleNamespace(load=unexpected),
         "extractor.filters": SimpleNamespace(OverlapDetector=unexpected, SingingDetector=unexpected,
                                              protect_pre_uvr_dialogue=unexpected),
@@ -102,29 +109,89 @@ class Workspace(unittest.TestCase):
 
 
 class MediaTests(Workspace):
+    def test_remaining_sentences_drop_silent_cues_but_keep_quiet_speech(self):
+        from extractor.stages.runner import remaining_sentences
+
+        samples = np.zeros(5 * 16000, dtype=np.float32)
+        samples[48000:72000] = .005 * np.sin(2 * np.pi * 220 * np.arange(24000) / 16000)
+        stem = self.root / "stem.wav"
+        sf.write(str(stem), samples, 16000)
+        guide = subtitles.SubtitleGuide([
+            subtitles.SubtitleCue(1, 0, 2, "转场"),
+            subtitles.SubtitleCue(2, 3, 4.5, "轻声对白"),
+        ], "episode.srt", aligned=True, anchors=[(1, 0), (4, 0)])
+        pipeline = SimpleNamespace(options=common.PipelineOptions(use_stt=False, export_all_sentences=True))
+        rows = remaining_sentences(pipeline, [guide.cue_span(c) for c in guide.cues], [], [], stem,
+                                   samples.view(Samples), guide, common._noop_progress, change_points=[])
+        self.assertEqual([(r.start, r.end) for r in rows], [(3, 4.5)])
+        self.assertTrue(rows[0].diagnostics["remaining_sentence_export"])
+
     def test_sparse_dialogue_is_not_silence(self):
         path = self.root / "sparse.wav"
         samples = np.zeros(20 * 16000 + 8000, dtype=np.float32)
 
-        def decode(source, rate):
-            pcm, actual = sf.read(str(source), dtype="float32")
-            self.assertEqual(actual, rate)
-            return pcm.view(Samples)
-
-        with patch.object(audio, "load_mono", side_effect=decode):
+        with patch.object(audio.torchaudio, "load", side_effect=ImportError("torchcodec")) as fallback:
             # The whole-file RMS of this voice burst falls below -55 dB.
             for peak, expected in ((0, True), (0.0003, True), (0.012, False)):
                 with self.subTest(peak=peak):
                     samples[-8000:] = peak * np.sin(np.arange(8000) * 2 * np.pi * 220 / 16000)
                     sf.write(str(path), samples, 16000, subtype="PCM_16")
                     self.assertIs(audio.is_effectively_silent(path), expected)
+            np.testing.assert_allclose(audio.load_mono(path).numpy(), samples, atol=1 / 32768)
+            fallback.assert_not_called()
+
+    def test_removed_background_is_not_residual_noise(self):
+        phase = 2 * np.pi * np.arange(32000) / 16000
+        voice = .18 * np.sin(200 * phase)
+        voice[:4000] = voice[-4000:] = 0
+        mix = voice + .32 * np.sin(600 * phase)
+        qc = acoustic_qc.evaluate_clip_acoustics(voice, speaker_score=.9, window_min=.8, raw_waveform=mix)
+        self.assertGreater(qc["raw_difference_ratio"], 1)
+        self.assertEqual(qc["quality_grade"], "Gold")
+        self.assertFalse(any("bgm" in flag for flag in acoustic_qc.acoustic_qc_flags(qc)))
+
+    def test_padded_references_share_clip_coordinates_and_indices(self):
+        stems = [self.root / name for name in ("short.wav", "long.wav")]
+        raw = [p.with_name("raw_" + p.name) for p in stems]
+        for stem, original, frames in zip(stems, raw, (9600, 48000)):
+            sf.write(str(stem), np.linspace(-.5, .5, frames), 16000, subtype="PCM_16")
+            original.write_bytes(stem.read_bytes())
+            audio.pad_for_separator(original)
+        spans = {stems[0]: [TimeSpan(0, .6)], stems[1]: [TimeSpan(.1, 1), TimeSpan(2, 2.9)]}
+        clips, originals = s01_media.S01MediaMethods()._make_paired_reference_clips(
+            stems, raw, spans, self.root / "dry", self.root / "raw")
+        self.assertEqual([p.name for p in clips], ["reference_001_001.wav", "reference_002_001.wav",
+                                                  "reference_002_002.wav"])
+        self.assertEqual([p.name for p in originals], [p.name for p in clips])
+        self.assertEqual(sf.info(str(clips[0])).frames, 9600)
+        for stem, original in zip(clips, originals):
+            self.assertEqual(original.read_bytes(), stem.read_bytes())
 
     def test_alignment_uses_selected_audio_relative_to_video(self):
-        self.assertEqual(media_cache.SCHEMA_VERSION, 11)
+        from launcher.media_probe import parse_ffprobe_streams, select_default_audio_stream
+
+        tracks = parse_ffprobe_streams({"streams": [
+            dict(index=i, codec_type="audio", tags=dict(language=lang, title=title), disposition={"default": default})
+            for i, (lang, title, default) in enumerate([
+                ("jpn", "Cast Commentary", 1), ("eng", "English Dub", 0), ("jpn", "Japanese Broadcast Audio", 1),
+            ])
+        ]})["audio"]
+        self.assertEqual(select_default_audio_stream(tracks)["stream_index"], 2)
+        # Any missed commentary marker would give that stream the Japanese-language advantage.
+        tracks = parse_ffprobe_streams({"streams": [
+            dict(index=1, codec_type="audio", tags={"title": "本編"}, disposition={"default": 1}),
+            dict(index=2, codec_type="audio", tags={"language": "jpn", "title": "オーディオコメンタリー"}),
+            dict(index=3, codec_type="audio", tags={"language": "jpn", "title": "副音声"}),
+            dict(index=4, codec_type="audio", tags={"language": "jpn"}, disposition={"comment": 1}),
+        ]})["audio"]
+        self.assertEqual(select_default_audio_stream(tracks)["stream_index"], 1)
+
+        self.assertEqual(media_cache.SCHEMA_VERSION, 12)
+        sync = "asetpts=PTS-STARTPTS,aresample=async=1:min_comp=0.100:min_hard_comp=0.100:first_pts=0"
         for container, video, start, offset, expected in (
-            (5, 7, 9, 2, "adelay=2000:all=1"),
-            (6.5, 7, 6.5, .5, "asetpts=PTS-STARTPTS,atrim=start=0.500000,asetpts=PTS-STARTPTS"),
-            (1000, 1000, 1000, 0, None), (0, 0, -0.021333, 0, None),
+            (5, 7, 9, 2, sync + ",adelay=2000:all=1"),
+            (6.5, 7, 6.5, .5, sync + ",atrim=start=0.500000,asetpts=PTS-STARTPTS"),
+            (1000, 1000, 1000, 0, sync), (0, 0, -0.021333, 0, sync),
         ):
             with self.subTest(video=video, start=start):
                 # Each probe is cached by the source path and its stat metadata.
@@ -147,12 +214,25 @@ class MediaTests(Workspace):
                 self.assertEqual(float(clip[clip.index("-ss") + 1]), 1.25 + offset)
 
     def test_embedded_mov_text_and_external_casefold(self):
-        movie = self.root / "Ep01.mp4"
+        from extractor.shot_boundaries import shot_cut_proposals
+
+        movie = self.root / "Ep01.m2ts"
         track = dict(stream_index=4, codec_name="mov_text", is_text=True, ext=".srt")
+
+        def extract(cmd):
+            Path(cmd[-1]).write_bytes(b"1\n00:00:00,000 --> 00:00:00,500\nbefore\n\n"
+                                      b"2\n00:00:01,000 --> 00:00:03,000\nhello\n")
+
+        self.stack.enter_context(patch.object(audio, "video_start_offset", return_value=1.5))
         with patch.object(audio, "probe_media_streams", return_value={"subtitles": [track]}), \
-                patch.object(audio, "_run") as run, patch.object(subtitles, "read_subtitles", return_value=[1]):
+                patch.object(audio, "_run", side_effect=extract) as run:
             result = audio.extract_embedded_subtitle(movie, self.root, 4)
         self.assertEqual(result.suffix, ".srt")
+        cue, = subtitles.read_subtitles(result)
+        self.assertEqual((cue.start, cue.end, cue.text), (0, 1.5, "hello"))
+        with patch.object(media_cache, "CACHE_ROOT", self.root), patch.object(audio, "has_video_stream", return_value=True), \
+                patch.object(audio, "_run", return_value=SimpleNamespace(stderr="pts_time:0.5 pts_time:3.25")):
+            self.assertEqual(shot_cut_proposals(movie, "a" * 64), [1.75])
         cmd = run.call_args.args[0]
         self.assertEqual(cmd[cmd.index("-map") + 1], "0:4")
         self.assertEqual(cmd[cmd.index("-c:s") + 1], "srt")
@@ -160,6 +240,40 @@ class MediaTests(Workspace):
         match.touch()
         (self.root / "ep010.ass").touch()
         self.assertEqual(subtitles.discover_subtitles_for_target(movie), [match])
+
+    def test_ass_dialogue_styles_only_supply_llm_context_when_aligned(self):
+        from extractor.llm_correction import SubtitleContextIndex, build_subtitle_context_for_span
+
+        path = self.root / "ep.ass"
+        styles = ("Subtitle", "Subtitles", "Subtitle-CHS", "Title")
+        path.write_text(
+            "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            + "".join(f"Dialogue: 0,0:00:0{i}.00,0:00:0{i+1}.00,{style},,0,0,0,,台词{i}\n"
+                      for i, style in enumerate(styles)), encoding="utf-8")
+        cues = subtitles.read_subtitles(path)
+        self.assertEqual([c.kind for c in cues], ["speech", "speech", "speech", "screen_text"])
+        guide = SimpleNamespace(aligned=True, cues=cues, cue_span=lambda c: TimeSpan(c.start, c.end))
+        self.assertEqual(build_subtitle_context_for_span(.4, .6, guide)["matched"], ["台词0"])
+        guide = subtitles.SubtitleGuide(cues, path.name)
+        guide.calibrate([TimeSpan(0, 1)])
+        self.assertIsNone(build_subtitle_context_for_span(.4, .6, guide))
+        explicit = SubtitleContextIndex(guide, allow_uncalibrated=True)
+        self.assertEqual(explicit.context(.4, .6)["matched"], ["台词0"])
+        self.assertIsNone(explicit.context(3.4, 3.6))  # Title is not spoken dialogue.
+        guide.report["status"] = "timeline_mismatch"
+        self.assertIsNone(SubtitleContextIndex(guide, allow_uncalibrated=True).context(.4, .6))
+
+    def test_auto_subtitle_skips_higher_priority_signs_only_track(self):
+        movie = self.root / "ep01.mkv"
+        signs, dialogue = self.root / "ep01.signs.ass", self.root / "ep01.ja.srt"
+        signs.write_text(
+            "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Signs,,0,0,0,,入口\n", encoding="utf-8")
+        dialogue.write_text("1\n00:00:01,000 --> 00:00:02,000\nおはよう\n", encoding="utf-8")
+        self.assertEqual(subtitles.discover_subtitles_for_target(movie), [signs, dialogue])
+        self.assertEqual(subtitles.discover_subtitle_for_target(movie), dialogue)
 
     def test_identity_source_is_selected_unseparated_track(self):
         # Bind actual call sites to the live dataclass signature. No identity
@@ -184,32 +298,149 @@ class MediaTests(Workspace):
                 self.assertTrue(any(key == "raw_original" and ast.unparse(expr.args[0]) == "target_normalized"
                                     for key, expr in normalized))
 
-    def test_cluster_report_names_media_while_analyzing_raw_track(self):
-        from extractor.nextgen import cluster_runtime
-        from extractor.nextgen.identity_cluster import AssignResult
-        from extractor.stages import s05_identity
+    def _identity_input(self, **options):
+        from extractor.stages import s03_guards
         from extractor.stages.identity_support import IdentitySupportMethods
 
-        pipeline = IdentitySupportMethods()
+        class Pipeline(IdentitySupportMethods, s03_guards.S03GuardsMethods):
+            pass
+
+        pipeline = Pipeline()
         pipeline.options = common.PipelineOptions(cluster_cross_episode_pool=False, cluster_wavlm_channel=False,
-                                                  cluster_wespeaker_arbitration=False, branch_validation=False)
+                                                  cluster_wespeaker_arbitration=False, branch_validation=False, **options)
         pipeline.device, pipeline._stage_audit, pipeline._pitch_guard = "cpu", None, None
         pipeline._reference_sha256 = pipeline._speaker_change_points = pipeline._raw_blocked_spans = ()
         pipeline._trace_spans = Mock()
         spans = [TimeSpan(0, 1)]
-        value = IdentityInput(
+        return IdentityInput(
             pipeline=pipeline, waveform=np.ones(16000, dtype=np.float32).view(Samples), spans=spans, vad=spans,
             verifier=Mock(), profile=SimpleNamespace(primary=SimpleNamespace(suggested_threshold=.7)),
             exclusions=[], rejected=[], stem=self.root / "target_vocals.wav", references=[], negative_references=[],
             target=self.root / "target_raw_16k.wav", source_sha256="a" * 64, job_id="ep01",
             progress=common._noop_progress, source_name="ep01.mkv",
         )
+
+    def test_cluster_report_names_media_while_analyzing_raw_track(self):
+        from extractor.nextgen import cluster_runtime
+        from extractor.nextgen.identity_cluster import AssignResult
+        from extractor.stages import s05_identity
+
+        value = self._identity_input()
         with patch.object(s05_identity, "resource_key", return_value=()), \
                 patch.object(cluster_runtime, "ClusterAnalyzer") as analyzer:
             analyzer.return_value.analyze.return_value = ([], AssignResult((), None, (), (), "no_turns"), {})
             s05_identity.ContinuousIdentityStage().run(value)
         self.assertEqual(analyzer.call_args.kwargs["raw_stem"], value.target)
-        self.assertEqual(pipeline._cluster_report["meta"]["source_name"], "ep01.mkv")
+        self.assertEqual(value.pipeline._cluster_report["meta"]["source_name"], "ep01.mkv")
+
+    def test_dual_track_bootstrap_reports_are_isolated_and_single_track_keeps_legacy_path(self):
+        from extractor.nextgen import cluster_runtime
+        from extractor.nextgen.identity_cluster import AssignResult
+        from extractor.stages import dual_track, s05_identity
+
+        value = self._identity_input(cluster_bootstrap=True, use_singing_detector=False, use_overlap_detector=False)
+        pipeline = value.pipeline
+        pipeline._job_paths = lambda job_id: {"output": self.root / job_id}
+        pipeline._candidate_cut_anchors = ()
+        pipeline._stage_audit = {}
+        pipeline._merge_short_silence_same_speaker = pipeline._split_micro_window_changes = lambda spans, *a, **kw: spans
+        guide = SimpleNamespace(aligned=True, overlapping_speech_spans=lambda: [])
+        # Exercise the real bootstrap writer with a distinct empty clustering result per pass.
+        analyzer = Mock(source_hash=value.source_sha256)
+        analyzer.profile = SimpleNamespace(primary_reference_floor=.7, secondary_reference_floor=.6)
+        analyzer.bank_context.return_value = {}
+        analyzer.analyze.return_value = ([], None, {})
+        analyzer.verify_temporal.side_effect = [
+            (AssignResult((), None, (), (), reason), {}) for reason in ("acoustic", "subtitle", "single")
+        ]
+        with patch.object(s05_identity, "resource_key", return_value=()), \
+                patch.object(cluster_runtime, "ClusterAnalyzer", return_value=analyzer), \
+                patch.object(dual_track, "_finalize_direct_selection", return_value=([], [])):
+            dual_track.run_tracks(value, guide, [], precomputed_cue_spans=[TimeSpan(.2, .9)])
+            dual_audit = pipeline._stage_audit
+            pipeline._stage_audit = {}
+            dual_track.run_tracks(value, None, [])
+
+        subtitle_audit = dual_audit["tracks"]["track2_subtitle"]["audit"]
+        for audit, directory, reason in (
+            (dual_audit, "bootstrap/track1_acoustic", "acoustic"),
+            (subtitle_audit, "bootstrap/track2_subtitle", "subtitle"),
+            (pipeline._stage_audit, "bootstrap", "single"),
+        ):
+            with self.subTest(track=reason):
+                relative = directory + "/bootstrap_report.json"
+                self.assertEqual(audit["bootstrap_report_path"], relative)
+                self.assertEqual(read_json(self.root / value.job_id / relative)["qualification"]["reason"], reason)
+
+    def test_raw_rescue_prefilter_matches_final_stem_gate(self):
+        # Load the real policy without constructing either encoder.
+        nn = SimpleNamespace(functional=SimpleNamespace())
+        spec = importlib.util.spec_from_file_location("extractor._speaker_policy", ROOT / "extractor/speaker.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: module, "torch.nn": nn, "torch.nn.functional": nn.functional}), \
+                patch.object(audio.torch, "nn", nn, create=True), \
+                patch.object(audio.torch, "inference_mode", return_value=lambda fn: fn, create=True):
+            spec.loader.exec_module(module)
+        verifier = module.DualSpeakerVerifier
+        threshold = .68
+        floors = verifier._raw_rescue_stem_floors(threshold)
+        np.testing.assert_allclose(floors, [.44, .40, .42, .38, .36, .32])
+
+        def decision(p, s, p_max, s_max, pair, p20, *, accepted=False):
+            return SimpleNamespace(accepted=accepted, tier="strong" if accepted else "rejected", paired_reference_median=pair,
+                                   primary=SimpleNamespace(score=p, reference_max_score=p_max, window_p20_score=p20),
+                                   secondary=SimpleNamespace(score=s, reference_max_score=s_max, window_p20_score=p20))
+
+        raw = decision(*([.9] * 6), accepted=True)
+        with patch.object(verifier, "_window_continuity", return_value=True):
+            for index in [None, *range(len(floors))]:
+                values = list(floors)
+                if index is not None:
+                    values[index] -= .001
+                stem = decision(*values)
+                with self.subTest(below_floor=index):
+                    eligible, _ = verifier._raw_rescue_prefilter(stem, threshold, 3.)
+                    passed, reason, _ = verifier._raw_rescue_gate(
+                        stem, raw, threshold, 3., clean_gate=True, allow_raw_rescue=True,
+                        channel_duration_delta=0., max_channel_duration_delta=.25)
+                    self.assertEqual((eligible, passed), (index is None, index is None), reason)
+
+    def test_null_cache_metadata_recomputes_separation(self):
+        from extractor.stages.base import ArtifactCache, ArtifactKey
+
+        cache = ArtifactCache(self.root)
+        key = ArtifactKey("test", "src", "impl", "settings")
+        cache.write(key, b"content")
+        write_json(self.root / key.digest / "artifact.json", None)
+        self.assertIsNone(cache.read(key))
+
+        source, dest = self.root / "in.wav", self.root / "vocals.wav"
+        sf.write(str(source), np.ones(1600), 16000)
+        value = s02_separation.SeparationInput([(source, dest)], "cpu", common._noop_progress)
+        with patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="1"), \
+                patch.object(media_cache, "CACHE_ROOT", self.root), \
+                patch.object(s02_separation, "file_sha256", return_value="a" * 64), \
+                patch.object(common, "UVR5Separator") as separator:
+            separate = separator.return_value.separate_many
+            separate.side_effect = lambda *args, **kwargs: dest.write_bytes(source.read_bytes())
+            stage = s02_separation.SeparationStage()
+            stage.run(value)
+            with patch.object(ArtifactCache, "read", return_value=b"null"):
+                stage.run(value)
+            self.assertEqual(separate.call_count, 2)
+
+    def test_truncated_ct2_model_invalidates_conversion(self):
+        from extractor.whisper_backend import _is_valid_ct2_dir
+
+        model = self.root / "model.bin"
+        model.write_bytes(b"converted")
+        for name in ("tokenizer.json", "vocabulary.json"):
+            write_json(self.root / name, {})
+        write_json(self.root / "conversion.json", dict(source="local", model_size=model.stat().st_size,
+                                                       model_sha256=hashlib.sha256(model.read_bytes()).hexdigest()))
+        self.assertTrue(_is_valid_ct2_dir(self.root, "local", verify_digest=True))
+        model.write_bytes(b"conv")
+        self.assertFalse(_is_valid_ct2_dir(self.root, "local"))
 
     def test_windows_role_names(self):
         roles = multi._unique_role_specs([(name, ["ref.wav"]) for name in ("Con", "LPT1.wav", "con", "Connor")])
@@ -238,6 +469,302 @@ class MediaTests(Workspace):
 
 
 class TranscriptionTests(unittest.TestCase):
+    def test_explicit_asr_engine_must_match_preset_in_pipeline_and_cli(self):
+        args = ["extract_cli.py", "-r", "ref.wav", "-t", "ep.wav", "--asr-engine"]
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            common.PipelineOptions(asr_engine="funasr", asr_model="whisper_turbo")
+        for key in ("silence_min_seconds", "silence_split_seconds", "silence_max_seconds"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "有限值"):
+                common.PipelineOptions(**{key: float("nan")})
+        pipeline = SimpleNamespace(PipelineOptions=common.PipelineOptions, ExtractionPipeline=Mock())
+        with patch.dict(sys.modules, {"extractor.pipeline": pipeline, "launcher.feedback": SimpleNamespace(BatchFeedback=Mock())}), \
+                patch.dict(os.environ), patch.object(sys, "path", sys.path[:]):
+            import extract_cli
+            for flags, reason in ((["funasr", "--asr-model", "whisper_turbo"], "不匹配"),
+                                  (["auto", "--asr-api-model", "remote"], "--asr-engine openai_api")):
+                with self.subTest(flags=flags), patch.object(sys, "argv", args + flags), \
+                        patch.object(sys, "stderr", new_callable=io.StringIO) as errors:
+                    with self.assertRaises(SystemExit) as stopped:
+                        extract_cli.main()
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn(reason, errors.getvalue())
+            pipeline.ExtractionPipeline.assert_not_called()
+
+    def test_dialogue_cleaning_preserves_times_and_rechecks_subtitle_similarity(self):
+        from extractor.stages.s06_transcription import S06TranscriptionMethods
+
+        stage = S06TranscriptionMethods()
+        self.assertEqual(subtitles.clean_dialogue_text("集合は10:30です。"), "集合は10:30です。")
+        text = "お姉ちゃん待って"
+        cue = SimpleNamespace(text="【お姉ちゃん】待って")
+        guide = SimpleNamespace(aligned=True, cues=[cue], cue_span=lambda _: TimeSpan(0, 2))
+        self.assertGreaterEqual(stage._text_similarity(text, cue.text), .70)
+        self.assertLess(stage._text_similarity(text, subtitles.clean_dialogue_text(cue.text)), .70)
+        self.assertEqual(stage._correct_text_with_subtitle(text, "ja", 0, 2, guide), (text, None))
+        for phrase, outro in (("谢谢", False), ("感谢", False), ("谢谢观看", True)):
+            self.assertIs(stage._is_hallucinated_text(phrase), outro, phrase)
+
+    def test_japanese_spelling_correction_requires_one_cue_of_comparable_extent(self):
+        from extractor.stages.s06_transcription import S06TranscriptionMethods
+
+        stage = S06TranscriptionMethods()
+        guide = subtitles.SubtitleGuide([], "episode.srt", aligned=True, anchors=[(0, 0), (2, 0)])
+
+        def correct(text, *cues):
+            guide.cues = [subtitles.SubtitleCue(i, *cue) for i, cue in enumerate(cues, 1)]
+            return stage._correct_text_with_subtitle(text, "ja", 0, 2, guide)
+
+        # The first cue alone passes even the stricter duration and length gates.
+        first = "ちょっと待ってください！"
+        full = first + "まだ！"
+        self.assertGreater(stage._text_similarity(full, first, min_length_ratio=.80), .70)
+        self.assertEqual(correct(full, (0, 1.6, first), (1.6, 2, "まだ！")), (full, None))
+        heard = "ちょっとまってください！"
+        fixed, evidence = correct(heard, (0, 1.5, first))
+        self.assertEqual(fixed, first)
+        self.assertEqual(evidence["subtitle_text_correction"]["stt_text"], heard)
+        for start, end in ((0, 1.4), (0, 3)):
+            self.assertEqual(correct(heard, (start, end, first)), (heard, None))
+        short = "ちょっと待って！"
+        for text, cue in ((short, first), (first, short)):
+            self.assertGreater(stage._text_similarity(text, cue), .70)
+            self.assertEqual(correct(text, (0, 2, cue)), (text, None))
+
+    def test_japanese_spelling_correction_does_not_restore_trimmed_words(self):
+        from extractor.stages.s06_transcription import S06TranscriptionMethods
+
+        stage = S06TranscriptionMethods()
+        full = "これは本当ですか"
+        guide = subtitles.SubtitleGuide([subtitles.SubtitleCue(1, 10, 13, full)], "episode.srt",
+                                        aligned=True, anchors=[(10, 0), (13, 0)])
+        heard = "これは本当です"
+        self.assertEqual(stage._correct_text_with_subtitle(heard, "ja", 10, 12.4, guide), (heard, None))
+        # The same timing still admits a spelling fix inside the spoken phrase.
+        typo = "これは本党ですか"
+        fixed, evidence = stage._correct_text_with_subtitle(typo, "ja", 10, 12.4, guide)
+        self.assertEqual(fixed, full)
+        self.assertEqual(evidence["subtitle_text_correction"]["stt_text"], typo)
+        guide.cues = [subtitles.SubtitleCue(1, 10, 13, "でも" + full)]
+        self.assertEqual(stage._correct_text_with_subtitle(full, "ja", 10.6, 13, guide), (full, None))
+
+    def test_long_turn_keeps_final_word_on_its_text_side_of_the_cut(self):
+        # The deepest valley precedes 走. The quieter gap at the punctuation is safe.
+        wave = np.full(14000, .2, dtype=np.float32)
+        wave[6800:6860] = 0
+        wave[6986:7014] = .001
+        words = [dict(text="走", start=6.9, end=6.97), dict(text="再", start=7.03, end=7.2)]
+        turn = CandidateSentence(0, 14, "先走。再见。", diagnostics={"word_timestamps": words})
+        fragments = [CandidateSentence(0, 7, "先走。"), CandidateSentence(7, 14, "再见。")]
+        left, right = acoustic_qc.split_overlong_sentences([turn], wave, {(0, 14): fragments}, sample_rate=1000)
+        self.assertEqual((left.text, right.text), ("先走。", "再见。"))
+        self.assertEqual(left.end, right.start)
+        self.assertGreaterEqual(left.end, words[0]["end"])
+        self.assertLessEqual(right.start, words[1]["start"])
+        self.assertEqual(left.diagnostics["word_timestamps"], words[:1])
+        self.assertEqual(right.diagnostics["word_timestamps"], words[1:])
+
+    def test_nested_turn_does_not_truncate_its_parent(self):
+        from extractor.stages.sentence_assembly import SentenceAssemblyMethods
+
+        turns = [CandidateSentence(a, b, "", accepted=True, diagnostics={"speaker_turn_index": i, "speech_block_index": 1})
+                 for i, (a, b) in enumerate(((0, 4), (1, 2)))]
+        merged, = SentenceAssemblyMethods._merge_adjacent_target_turns(turns, minimum_seconds=.35)
+        self.assertEqual((merged.start, merged.end), (0, 4))
+
+    def test_direct_extension_requires_fresh_acceptance_despite_high_scores(self):
+        from extractor.stages.direct_refinement import refine_direct_selections
+
+        wave = np.full(19200, .1, dtype=np.float32).view(Samples)
+        guide = SimpleNamespace(aligned=True, cues=[TimeSpan(0, 1.2)], cue_span=lambda cue: cue,
+                                overlapping_speech_spans=lambda: [])
+        scores = SimpleNamespace(score=.9, window_min_score=.8, window_p20_score=.85, vote_ratio=1, window_vote_ratio=1)
+        for allow_extension, end in ((False, .8), (True, 1.2)):
+            def verify(sub, profile, *, threshold, duration):
+                return SimpleNamespace(primary=scores, secondary=scores, accepted=duration <= .8 or allow_extension)
+
+            verifier = SimpleNamespace(_ensure_secondary=lambda _: None, verify_waveform=Mock(side_effect=verify))
+            with self.subTest(allow_extension=allow_extension):
+                kept, _ = refine_direct_selections(
+                    [CandidateSentence(0, .8, "", accepted=True)], waveform=wave, verifier=verifier,
+                    profile=SimpleNamespace(), exclusions=(), guide=guide)
+                self.assertIn(1.2, [call.kwargs["duration"] for call in verifier.verify_waveform.call_args_list])
+                self.assertEqual([(s.start, s.end, s.accepted) for s in kept], [(0, end, True)])
+
+    def test_direct_trim_requires_a_fresh_positive_verdict_despite_high_scores(self):
+        from extractor.stages.direct_refinement import refine_direct_selections
+
+        wave = np.full(32000, .1, dtype=np.float32).view(Samples)
+        for accepted, tier in ((False, "strong"), (True, "rejected"), (True, "strong")):
+            def verify(sub, profile, *, threshold, duration):
+                # The first 750 ms are a different speaker. Only the retained body scores highly.
+                scores = SimpleNamespace(score=.1 if duration == .75 else .9, window_min_score=.8,
+                                         window_p20_score=.85, vote_ratio=1, window_vote_ratio=1)
+                return SimpleNamespace(primary=scores, secondary=scores, accepted=accepted, tier=tier)
+
+            with self.subTest(accepted=accepted, tier=tier):
+                rejected = []
+                kept, _ = refine_direct_selections(
+                    [CandidateSentence(0, 2, "", accepted=True)], waveform=wave, profile=SimpleNamespace(),
+                    verifier=SimpleNamespace(_ensure_secondary=lambda _: None, verify_waveform=verify),
+                    exclusions=(), confirmed_change_points=(.75,), rejected=rejected)
+                if accepted and tier != "rejected":
+                    self.assertEqual([(c.start, c.end) for c in kept], [(.75, 2)])
+                else:
+                    self.assertEqual(kept, [])
+                    cut, = rejected
+                    self.assertEqual((cut.start, cut.end, cut.accepted), (.75, 2, False))
+                    self.assertIn("声纹复核", cut.reject_reason)
+
+    def test_direct_exclusion_blocks_rejoining_across_an_unchanged_turn(self):
+        from extractor.stages.direct_refinement import refine_direct_selections
+
+        target, rival = np.array([1., 0.]), np.array([.8, .6])
+
+        def role(vector):
+            ref = SimpleNamespace(centroid=vector, embeddings=vector[None, :])
+            return SimpleNamespace(primary=ref, secondary=ref)
+
+        def embed(waves, **kwargs):
+            # Both encoders prefer the same rival only on the middle turn. The
+            # wider gap and the entire parent would pass the join checks.
+            return np.stack([rival if w.min() > .15 else target for w in waves])
+
+        def tensor(values, dtype):
+            return np.asarray(values, dtype=dtype).view(Samples)
+
+        encoder = SimpleNamespace(_embeddings_from_waveforms=embed)
+        scores = SimpleNamespace(score=1., window_min_score=1., window_p20_score=1., vote_ratio=1., window_vote_ratio=1.)
+        verifier = SimpleNamespace(
+            primary=encoder, secondary=encoder, _ensure_secondary=lambda p: p.secondary,
+            verify_waveform=Mock(return_value=SimpleNamespace(accepted=True, primary=scores, secondary=scores)),
+            exclusion_audit=lambda *args: {"excluded_role_rejected": False},
+        )
+        turns = [CandidateSentence(a, b, "", accepted=True) for a, b in ((0, 1), (1.05, 1.55), (1.6, 2.6))]
+        wave = np.full(round(turns[-1].end * 16000), .1, dtype=np.float32).view(Samples)
+        wave[round(turns[1].start * 16000):round(turns[1].end * 16000)] = .2
+        parent = {"clusters": [{"is_target": True, "members": [{"span": [0, 2.6]}]}]}
+        rejected = []
+        with patch.multiple(sys.modules["torch"], create=True, as_tensor=tensor, tensor=tensor,
+                            float32=np.float32, quantile=np.quantile):
+            kept, _ = refine_direct_selections(turns, waveform=wave, verifier=verifier, profile=role(target),
+                                                exclusions=[role(rival)], reports=[parent], rejected=rejected)
+        self.assertEqual([(c.start, c.end, c.accepted) for c in kept], [(0, 1, True), (1.6, 2.6, True)])
+        excluded, = rejected
+        self.assertEqual((excluded.start, excluded.end, excluded.accepted), (1.05, 1.55, False))
+        self.assertIn("排除角色", excluded.reject_reason)
+
+    def test_named_overlaps_trim_and_recertify_the_longest_side_unless_mostly_covered(self):
+        def candidate(start, end, score):
+            return CandidateSentence(start, end, "", speaker_score=score, accepted=True)
+
+        for a, b, kept, removed in (
+            (candidate(10, 17.5, .74), candidate(17, 17.9, .82), (10, 17), (17, 17.5)),
+            (candidate(10, 18, .70), candidate(11, 12, .85), (12, 18), (10, 12)),
+            (candidate(10, 11, .70), candidate(10, 10.6, .85), None, (10, 11)),
+        ):
+            with self.subTest(winner=(b.start, b.end)):
+                outputs = {"A": ([a], []), "B": ([b], [])}
+                verified = []
+
+                def recertify(name, part):
+                    verified.append((name, part.start, part.end))
+                    return True
+
+                lost = multi._resolve_named_overlaps(outputs, minimum=.85, recertify=recertify)
+                self.assertEqual(lost["A"], [removed])
+                self.assertEqual(outputs["B"], ([b], []))
+                if kept is None:
+                    self.assertEqual(outputs["A"], ([], [a]))
+                    self.assertIn("归属更高分目标角色", a.reject_reason)
+                    self.assertEqual(verified, [])
+                else:
+                    self.assertEqual(outputs["A"], ([a], []))
+                    self.assertEqual((a.start, a.end), kept)
+                    self.assertEqual(verified, [("A", *kept)])
+
+    def test_short_remainders_claim_no_samples_but_speaker_changes_still_cut(self):
+        from extractor.stages.remainder_export import remaining_spans
+
+        self.assertEqual(remaining_spans([(9.95, 10.75), (10, 11.5)], [], minimum_seconds=.85),
+                         [TimeSpan(10, 11.5)])
+        self.assertEqual(remaining_spans([(9.95, 12)], [], minimum_seconds=.85, change_points=[10.75]),
+                         [TimeSpan(10.75, 12)])
+
+    def test_overlapping_remainders_extend_short_tails_only_across_continuous_speech(self):
+        from extractor.stages.remainder_export import remaining_spans
+
+        clean = [(9.90, 11.25), (10, 11.80)]
+        self.assertEqual(remaining_spans(clean, [], minimum_seconds=.85), [TimeSpan(9.90, 11.80)])
+        for spans, fences in ((clean, {"change_points": [11.25]}),
+                              (clean + [(11.25, 11.80)], {}),
+                              (clean, {"blocked": [(11.25, 11.30)]})):
+            with self.subTest(spans=spans, fences=fences):
+                self.assertEqual(remaining_spans(spans, [], minimum_seconds=.85, **fences),
+                                 [TimeSpan(9.90, 11.25)])
+
+    def test_overlong_track_union_certifies_only_the_shorter_tracks_remainder(self):
+        from extractor.stages.dual_track import merge_tracks
+
+        longer = CandidateSentence(9.95, 21, "", accepted=True)
+        for approve in (True, False):
+            def certify(part):
+                part.accepted = approve
+                return part if approve else None
+
+            verify = Mock(side_effect=certify)
+            rejected = []
+            with self.subTest(approve=approve):
+                kept, _ = merge_tracks(
+                    [CandidateSentence(0, 10, "", accepted=True)], [longer], maximum_gap=.5, maximum_seconds=20,
+                    blocked=(), rows=(), changes=(), verify_union=verify, gap_verified=None, rejected=rejected)
+                verify.assert_called_once()
+                part, = verify.call_args.args
+                self.assertEqual((part.start, part.end), (0, 9.95))
+                expected = [(0, 9.95), (9.95, 21)] if approve else [(9.95, 21)]
+                self.assertEqual([(c.start, c.end) for c in kept], expected)
+                self.assertEqual(rejected, [] if approve else [part])
+
+    def test_direct_union_partitions_the_entire_selection_at_speaker_changes(self):
+        from extractor.stages.export_timeline import union_selected
+
+        for end, inner_end, change in ((5, 3.5, 2), (4, 3.05, 3)):
+            with self.subTest(change=change):
+                selected, _ = union_selected([CandidateSentence(0, end, "", accepted=True)],
+                                             [CandidateSentence(2, inner_end, "", accepted=True)],
+                                             change_points=[change])
+                self.assertEqual([(c.start, c.end) for c in selected], [(0, change), (change, end)])
+
+    def test_subtitle_track_physical_veto_trims_acoustic_track_even_without_cluster_enforcement(self):
+        from extractor.stages import dual_track, s03_guards
+
+        guide = SimpleNamespace(aligned=True, overlapping_speech_spans=lambda: [])
+        for mode in ("off", "audit"):
+            pipeline = s03_guards.S03GuardsMethods()
+            pipeline.options = common.PipelineOptions(cluster_identity_mode=mode, branch_validation=True)
+            pipeline._stage_audit, pipeline._cluster_report = {}, None
+            pipeline._speaker_change_points = pipeline._candidate_cut_anchors = pipeline._raw_blocked_spans = ()
+            pipeline._trace_spans = Mock()
+            pipeline._merge_short_silence_same_speaker = pipeline._split_micro_window_changes = Mock(return_value=[])
+            first = dual_track.IdentityOutput([CandidateSentence(0, 4, "", accepted=True)], None)
+            value = IdentityInput(pipeline, np.zeros(64000).view(Samples), [], [], None, None, [], [],
+                                  Path("stem.wav"), [], [], Path("raw.wav"), "a" * 64, "job", common._noop_progress)
+            with self.subTest(mode=mode), patch.object(dual_track.ContinuousIdentityStage, "run", return_value=first), \
+                    patch.object(dual_track, "certify_exact", side_effect=lambda p, parts, *a, **kw: parts):
+                output = dual_track.run_tracks(value, guide, [], precomputed_cue_spans=[],
+                                               track2_extra_overlap=[TimeSpan(1, 2)])
+                self.assertEqual([(c.start, c.end) for c in output.accepted], [(0, 1), (2, 4)])
+
+    def test_asr_api_key_in_public_fields_is_rejected_from_eight_characters(self):
+        url = "http://127.0.0.1:8888/v1"
+        config = dict(base_url=url, model="whisper", api_key="0")
+        self.assertEqual(asr_backend.validate_asr_api_config(config),
+                         dict(config, base_url=url + "/audio/transcriptions"))
+        short = dict(config, api_key="local07", model="whisper-local07")
+        self.assertEqual(asr_backend.validate_asr_api_config(short)["model"], short["model"])
+        for field, value in (("base_url", url + "/local008"), ("model", "whisper-local008")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "不能包含 API Key"):
+                asr_backend.validate_asr_api_config(dict(config, api_key="local008", **{field: value}))
+
     def test_openai_batch_failure_policy(self):
         engine = asr_backend.ASRTranscriber(asr_engine="openai_api", asr_api_config={
             "base_url": "https://offline.invalid/v1", "api_key": "local-test-key", "model": "speech",
@@ -267,6 +794,18 @@ class TranscriptionTests(unittest.TestCase):
                 self.assertEqual(engine.last_batch_errors, 1)
                 self.assertEqual([r.diagnostics["asr_batch_errors"] for r in results], [1, 1])
 
+    def test_english_only_whisper_skips_language_detection_in_auto_mode(self):
+        from extractor.whisper_backend import FasterWhisperBackend
+
+        backend = FasterWhisperBackend.__new__(FasterWhisperBackend)
+        backend.device, backend.batch_size = "cpu", 1
+        backend.model = SimpleNamespace(model=SimpleNamespace(is_multilingual=False),
+                                        detect_language=Mock(return_value=("ja", 1.)))
+        backend._batch = Mock(return_value=[{"text": "hello"}])
+        backend.recognize_many([np.full(16000, .1, dtype=np.float32)], language="auto")
+        backend.model.detect_language.assert_not_called()
+        self.assertEqual(backend._batch.call_args.args[1], "en")
+
     def test_whisper_preserves_repetitions_and_mixed_timestamp_order(self):
         chunks = [{"text": "哈", "timestamp": [0, .15]}, {"text": "哈", "timestamp": [.15, .3]},
                   {"text": "真"}, {"text": "好", "timestamp": [.5, .8]}, {"text": "啊"}]
@@ -294,11 +833,12 @@ class CheckpointTests(Workspace):
         self.options = common.PipelineOptions(use_singing_detector=False, use_overlap_detector=False,
                                               cluster_cross_episode_pool=False)
 
-    def checkpoint(self, mode="single", resume=None):
+    def checkpoint(self, mode="single", resume=None, **remote):
         return s07_export.BatchCheckpoint(
             mode, self.targets, [self.ref] if mode == "single" else [], [], self.options, common._noop_progress,
             resume_batch_dir=resume, reserved_batch_id=None, subtitles=None, audio_tracks=None,
             subtitle_tracks=None, disabled_subtitles=None, roles=None if mode == "single" else [], export_all=mode != "single",
+            **remote,
         )
 
     def archive(self, directory, destination):
@@ -316,19 +856,168 @@ class CheckpointTests(Workspace):
             self.assertNotIn("batch_state.json", archive.namelist())
             self.assertIsNone(archive.testzip())
 
+    def test_runner_and_batch_choose_the_same_vob_and_mpg_audio_stream_without_probing_plain_audio(self):
+        from extractor.stages import runner
+
+        class Pipeline(runner.RunnerMethods, s01_media.S01MediaMethods):
+            pass
+
+        class BeforeDecode(Exception):
+            pass
+
+        containers = [self.root / "first.vob", self.root / "second.mpg"]
+        self.targets = [*containers, self.targets[0], self.root / "music.mp3"]
+        for path in self.targets:
+            path.touch()
+        streams = [dict(stream_index=1, language="eng", default=True), dict(stream_index=4, language="jpn")]
+        probe = Mock(return_value={"audio": streams})
+        decode = Mock(side_effect=BeforeDecode)
+        pipeline = Pipeline()
+        pipeline.options = self.options
+        pipeline._invalidate_changed_tail_scorer = Mock()
+        pipeline._prepare_references = Mock(return_value=([self.ref], [1.0], True))
+        with patch.object(runner, "media_cache_dependencies", return_value={}), \
+                patch.multiple(common, probe_media_streams=probe, normalize_audio=decode, MODEL_POOL=Mock(),
+                               media_cache_hit=Mock(return_value=None), media_cache_dir=Mock(return_value=self.root)):
+            batch = self.checkpoint()
+            self.assertCountEqual([call.args[0] for call in probe.call_args_list], containers)
+            self.assertEqual(batch.audio_tracks, {path: 4 for path in containers})
+            self.assertEqual(batch.state["audio_tracks"], {str(path): 4 for path in containers})
+            probe.reset_mock()
+            for target in self.targets:
+                with self.subTest(target=target.name):
+                    with self.assertRaises(BeforeDecode):
+                        pipeline.run([self.ref], target, job_id="decode-" + target.name, disable_subtitle=True)
+                    self.assertEqual(decode.call_args.args[0], target)
+                    self.assertEqual(decode.call_args.kwargs.get("audio_stream_index"), batch.audio_tracks.get(target))
+            self.assertCountEqual([call.args[0] for call in probe.call_args_list], containers)
+
+    def test_shared_work_and_output_root_only_cleans_scratch_files(self):
+        from extractor.stages.runner import cleanup_work
+
+        with patch.object(common, "WORK_ROOT", common.OUTPUT_ROOT):
+            paths = s01_media.S01MediaMethods()._job_paths("job")
+            paths["output"].mkdir()
+            result = paths["output"] / "voice.wav"
+            result.write_bytes(b"finished")
+            paths["root"].mkdir(parents=True)
+            paths["normalized_target"].touch()
+            cleanup_work(paths["root"], paths["output"])
+            self.assertFalse(paths["root"].exists())
+            with self.assertLogs(common.LOGGER, level="WARNING"):
+                cleanup_work(paths["output"], paths["output"])
+            self.assertEqual(result.read_bytes(), b"finished")
+
     def test_single_resume_rejects_mode_and_same_size_input_changes(self):
+        source = self.targets[0]
+        sf.write(str(source), np.zeros(3 * 1024 * 512, dtype=np.int16), 16000)
         cp = self.checkpoint()
-        self.assertEqual(read_json(cp.directory / "batch_state.json")["mode"], "single")
+        state = read_json(cp.directory / "batch_state.json")
+        self.assertEqual(state["mode"], "single")
         with self.assertRaisesRegex(ValueError, "模式"):
             self.checkpoint("zero_ref", cp.directory)
-        source = self.targets[0]
+        with patch.object(self.options, "export_sample_rate", 44100), self.assertRaisesRegex(ValueError, "export_sample_rate"):
+            self.checkpoint(resume=cp.directory)
+        fingerprint = state["input_fingerprints"][str(source)]
+        self.assertEqual(fingerprint["sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+        state["input_fingerprints"][str(source)] = {"size": fingerprint["size"], "sample_sha256": "a" * 64}
+        with self.assertRaisesRegex(ValueError, "完整 SHA-256"):
+            s07_export.validate_batch_fingerprints(state)
         original = source.stat()
         with source.open("r+b") as stream:
-            stream.seek(-1, os.SEEK_END)
+            stream.seek(original.st_size // 2)
             stream.write(b"\x01")
         os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertNotEqual(media_cache.file_fingerprint(source)["sha256"], fingerprint["sha256"])
         with self.assertRaisesRegex(ValueError, "指纹"):
             self.checkpoint(resume=cp.directory)
+
+    def test_windows_resume_and_archive_match_target_names_case_insensitively(self):
+        source = self.targets[0].rename(self.root / "EP01.mkv")
+        self.targets = [source]
+        with patch.object(common, "probe_media_streams", return_value={"audio": []}):
+            cp = self.checkpoint()
+        root = cp.directory
+        episode = root / "001_EP01"
+        (episode / "audio").mkdir(parents=True)
+        row = dict(start=0, end=1, accepted=True, text="旧稿", audio_file="audio/1.wav")
+        (episode / row["audio_file"]).write_bytes(source.read_bytes())
+        child = dict(target="ep01.MKV", sentences=[row])
+        write_json(episode / "manifest.json", child)
+        saved = dict(row, target_index=1, target=source.name, source_media=str(source),
+                     audio_file="001_EP01/audio/1.wav", text="工作台新稿")
+        summary = dict(target="ep01.MKV", output_dir=episode.name)
+        manifest = dict(batch_id=root.name, mode="single", targets=[summary], sentences=[saved])
+        s07_export._write_transcript_files(root, [saved], mode="single")
+        cp.save("finalizing", [1])
+        with patch.object(os.path, "normcase", ntpath.normcase):
+            write_json(root / "batch_manifest.json", dict(manifest, targets=[dict(summary, target="EP02.mkv")]))
+            with self.assertRaisesRegex(ValueError, "批次清单"):
+                s07_export.recover_batch_checkpoint(root)
+            with self.assertRaisesRegex(ValueError, "已提交集的清单"):
+                s07_export._read_child_manifest(episode, "EP02.mkv")
+
+            write_json(root / "batch_manifest.json", manifest)
+            state, recovered = s07_export.recover_batch_checkpoint(root)
+            self.assertEqual(recovered, manifest)
+            self.assertEqual(s07_export._read_child_manifest(episode, source.name), child)
+            result = s07_export.resume_archive(root, self.root, state, recovered)
+        with zipfile.ZipFile(result.archive_path) as archive:
+            self.assertEqual(json.loads(archive.read("001_EP01/manifest.json"))["sentences"][0]["text"], saved["text"])
+
+    def test_resume_binds_available_filters_without_rejecting_legacy_checkpoints(self):
+        class BeforeMedia(Exception):
+            pass
+
+        pipeline = multi.MultiSpeakerMethods()
+        pipeline.options = common.PipelineOptions(use_diarization=False, use_stt=True)
+        (self.root / "model.pt").touch()
+        missing = self.root / "missing"
+        # Stop after the real checkpoint has been created or reopened, before loading any model.
+        self.stack.enter_context(patch.object(multi, "work_directory", side_effect=BeforeMedia))
+        self.stack.enter_context(patch.multiple(common, VAD_MODEL=self.root, PANNS_MODEL=self.ref, OVERLAP_MODEL=self.ref))
+        self.stack.enter_context(patch("extractor.config.PANNS_LABELS", self.ref))
+        for mode, uvr, changed in (("stt_only", missing, "VAD_MODEL"), ("preprocess", self.ref, "OVERLAP_MODEL")):
+            with self.subTest(mode=mode), patch.object(common, "UVR_MODEL", uvr):
+                directory = self.root / new_batch_id()
+                with self.assertRaises(BeforeMedia):
+                    pipeline.run_multi_many([], self.targets, reserved_batch_id=directory.name)
+                path = directory / "batch_state.json"
+                state = read_json(path)
+                self.assertEqual(state["mode"], mode)
+                full = mode == "preprocess"
+                self.assertEqual(state["effective_filters"], {
+                    "use_vad": True, "use_uvr": full, "use_singing": full, "use_overlap": full,
+                })
+                with self.assertRaises(BeforeMedia):
+                    pipeline.run_multi_many([], self.targets, resume_batch_dir=directory)
+                with patch.object(common, changed, missing):
+                    with self.assertRaisesRegex(ValueError, "过滤器不一致"):
+                        pipeline.run_multi_many([], self.targets, resume_batch_dir=directory)
+                    del state["effective_filters"]
+                    write_json(path, state)
+                    with self.assertRaises(BeforeMedia):
+                        pipeline.run_multi_many([], self.targets, resume_batch_dir=directory)
+
+    def test_resume_binds_remote_models_and_endpoints_but_allows_key_rotation(self):
+        self.options = common.PipelineOptions(asr_engine="openai_api", use_llm_correction=True)
+        services = {
+            "asr_api_config": dict(base_url="https://asr.example/v1", model="transcriber", api_key="private-asr"),
+            "llm_config": dict(base_url="https://llm.example/v1", model="editor", api_key="private-llm"),
+        }
+        directory = self.checkpoint(**services).directory
+        state = read_json(directory / "batch_state.json")
+        self.assertEqual(set(state["remote_fingerprints"]), {"asr", "llm"})
+        for config in services.values():
+            self.assertNotIn(config["api_key"], json.dumps(state))
+            config["api_key"] += "-rotated"
+        resumed = self.checkpoint(resume=directory, **services)
+        self.assertEqual(resumed.state["remote_fingerprints"], state["remote_fingerprints"])
+        for name, config in services.items():
+            for field, value in (("model", "replacement"), ("base_url", "https://other.example/v1")):
+                changed = {**services, name: {**config, field: value}}
+                with self.subTest(service=name, field=field), self.assertRaisesRegex(ValueError, name[:3].upper()):
+                    self.checkpoint(resume=directory, **changed)
 
     def empty_child(self, refs, target, *, job_id, **kwargs):
         output = self.root / job_id
@@ -340,10 +1029,22 @@ class CheckpointTests(Workspace):
     def test_single_resume_reuses_committed_child_and_replaces_uncommitted_tree(self):
         cp = self.checkpoint()
         folder = cp.directory / "001_first"
-        folder.mkdir()
-        write_json(folder / "manifest.json", {"target": "first.wav", "sentences": []})
+        (folder / "audio").mkdir(parents=True)
+        (folder / "audio" / "take.wav").write_bytes(self.targets[0].read_bytes())
+        row = dict(audio_file="audio/take.wav", start=0, end=1, accepted=True, text="", language="auto",
+                   diagnostics={"transcript_pending": True})
+        old = dict(row, audio_file="audio/again.wav", text="旧台词", whisper_text="旧识别", language="zh",
+                   diagnostics={"language_code": "zh"})
+        (folder / old["audio_file"]).write_bytes(self.targets[0].read_bytes())
+        write_json(folder / "manifest.json", {"target": "first.wav", "sentences": [row, old]})
+        # The workbench writes its transcript only to the batch snapshot.
+        saved = dict(row, target="first.wav", target_index=1, audio_file="001_first/audio/take.wav",
+                     text="補完した台詞", language="ja", language_code="ja")
+        revised = dict(saved, audio_file="001_first/audio/again.wav", text="再認識した台詞",
+                       whisper_text="再認識した台詞", diagnostics={"transcript_pending": False})
         write_json(cp.directory / "batch_manifest.json", {
-            "batch_id": cp.directory.name, "mode": "single", "sentences": [], "targets": [{"target": "first.wav"}],
+            "batch_id": cp.directory.name, "mode": "single", "sentences": [saved, revised],
+            "targets": [{"target": "first.wav"}],
         })
         cp.save("running", [1])
         stale = cp.directory / "002_second"
@@ -366,8 +1067,169 @@ class CheckpointTests(Workspace):
         writer.assert_called_once()
         pipeline.run.assert_called_once()
         self.assertEqual([r.output_dir for r in result.results], [folder, stale])
+        restored = read_json(result.manifest_path)["sentences"]
+        self.assertEqual([(r["text"], r["whisper_text"], r["language"], r["language_code"]) for r in restored],
+                         [(r["text"], r["text"], "ja", "ja") for r in (saved, revised)])
+        for row in restored:
+            self.assertIs(row["diagnostics"]["transcript_pending"], False)
         self.assertFalse((stale / "stale.wav").exists())
         self.assertEqual(backup.read_bytes(), b"manual take")
+
+    def test_resume_and_archive_only_recovery_refresh_episode_transcripts(self):
+        self._check_transcript_recovery(["续跑主句", "续跑余句"], ["归档主句", "归档余句"])
+
+    def test_empty_retranscription_supersedes_stale_episode_text_on_resume_and_archive(self):
+        self.assertTrue(s07_export._has_transcript({"text": "", "stt_pending": False}))
+        self.assertFalse(s07_export._has_transcript({"text": "", "stt_pending": True}))
+        # Clear a different previously nonempty transcript on each recovery path.
+        self._check_transcript_recovery(["续跑主句", ""], ["", "归档余句"])
+
+    def _check_transcript_recovery(self, resumed, archived):
+        self.options.export_all_sentences = True
+        cp = self.checkpoint()
+        root = cp.directory
+        episode = root / "001_first"
+        rows = [
+            dict(start=0, end=1, text="旧主句", accepted=True, audio_file="audio/1.wav", text_file="text/1.txt"),
+            dict(start=1, end=2, text="旧余句", accepted=False, audio_file="remaining_audio/1.wav",
+                 text_file="remaining_text/1.txt", diagnostics={"remaining_sentence_export": True}),
+        ]
+        for row in rows:
+            row.update(whisper_text="旧识别", language="zh")
+            wav, txt = (episode / row[k] for k in ("audio_file", "text_file"))
+            wav.parent.mkdir(parents=True)
+            txt.parent.mkdir()
+            wav.write_bytes(self.targets[0].read_bytes())
+            txt.write_bytes(row["text"].encode("utf-8"))
+        write_json(episode / "manifest.json", dict(target="first.wav", sentences=rows))
+        write_json(episode / "remaining_manifest.json", dict(count=1, sentences=rows[1:]))
+        s07_export._write_transcript_files(episode, rows)
+        manifest = dict(batch_id=root.name, mode="single", targets=[dict(target="first.wav", output_dir=episode.name)],
+                        sentences=[dict(r, target="first.wav", target_index=1,
+                                        audio_file=f"{episode.name}/{r['audio_file']}",
+                                        text_file=f"{episode.name}/{r['text_file']}") for r in rows])
+        pipeline = s07_export.S07ExportMethods()
+        pipeline.options, pipeline.run = self.options, self.empty_child
+
+        # A second workbench edit after the final snapshot must also reach an archive-only retry.
+        for status, texts, language in (("running", resumed, "ja"), ("finalizing", archived, "en")):
+            with self.subTest(status=status):
+                for row, text in zip(manifest["sentences"], texts):
+                    row.update(text=text, whisper_text=text, language=language, stt_pending=False)
+                write_json(root / "batch_manifest.json", manifest)
+                if status == "running":
+                    cp.save(status, [1])
+                    result = pipeline.run_many([self.ref], self.targets, resume_batch_dir=root)
+                else:
+                    cp.save(status, [1, 2])
+                    result = s07_export.resume_archive(root, self.root, *s07_export.load_batch_checkpoint(root))
+                manifest = read_json(result.manifest_path)
+                child = read_json(episode / "manifest.json")["sentences"]
+                for records in (manifest["sentences"], child):
+                    self.assertEqual([(r["text"], r["whisper_text"], r["language"]) for r in records],
+                                     [(text, text, language) for text in texts])
+                self.assertEqual(read_json(episode / "remaining_manifest.json"), dict(count=1, sentences=child[1:]))
+                for original, updated in zip(rows, child):
+                    for key in ("audio_file", "text_file"):
+                        self.assertEqual(updated[key], original[key])
+                    self.assertEqual((episode / updated["text_file"]).read_text(encoding="utf-8"), updated["text"])
+                for directory, prefix, title in ((root, "batch_", "[first.wav] "), (episode, "", "")):
+                    with (directory / f"{prefix}manifest.csv").open(encoding="utf-8-sig", newline="") as stream:
+                        self.assertEqual([r["text"] for r in csv.DictReader(stream)], texts)
+                    srt = (directory / f"{prefix}transcript.srt").read_text(encoding="utf-8")
+                    self.assertEqual(srt.splitlines(), ["1", "00:00:00,000 --> 00:00:01,000", title + texts[0]])
+                with zipfile.ZipFile(result.archive_path) as archive:
+                    for path in [result.manifest_path, root / "batch_manifest.csv", result.transcript_path,
+                                 episode / "manifest.json", episode / "manifest.csv", episode / "transcript.srt",
+                                 episode / "remaining_manifest.json", *(episode / r["text_file"] for r in rows)]:
+                        self.assertEqual(archive.read(path.relative_to(root).as_posix()), path.read_bytes())
+
+    def test_multi_target_resume_refreshes_only_committed_role_transcripts(self):
+        class Pipeline(multi.MultiSpeakerMethods, s01_media.S01MediaMethods):
+            device = "cpu"
+
+        pipeline = Pipeline()
+        pipeline.options = self.options
+        other_ref = self.root / "other.wav"
+        sf.write(str(other_ref), np.full(16000, .4), 16000)
+        roles = [common.TargetRoleSpec("Alice", (self.ref,)), common.TargetRoleSpec("Bob", (other_ref,))]
+        cp = s07_export.BatchCheckpoint(
+            "multi_target", self.targets, roles[0].references, [], self.options, common._noop_progress,
+            resume_batch_dir=None, reserved_batch_id=None, subtitles=None, audio_tracks=None,
+            subtitle_tracks=None, disabled_subtitles=None, roles=roles,
+        )
+        root = cp.directory
+        episode = root / "Alice" / "001_first"
+        row = dict(start=0, end=1, accepted=True, text="旧稿", audio_file="audio/1.wav", text_file="text/1.txt")
+        for key, data in (("audio_file", self.targets[0].read_bytes()), ("text_file", row["text"].encode())):
+            file = episode / row[key]
+            file.parent.mkdir(parents=True)
+            file.write_bytes(data)
+        write_json(episode / "manifest.json", dict(target="first.wav", sentences=[row]))
+        s07_export._write_transcript_files(episode, [row])
+        saved = dict(row, target="first.wav", target_index=1, speaker_label="Alice", speaker_kind="target",
+                     audio_file="Alice/001_first/audio/1.wav", text_file="Alice/001_first/text/1.txt", text="续跑新稿")
+        # The batch snapshot can be one episode ahead of the durable commit. Its child is incomplete.
+        pending = root / "Bob" / "002_second"
+        pending.mkdir(parents=True)
+        (pending / "manifest.json").write_bytes(b"{")
+        stale = dict(saved, target="second.wav", target_index=2, speaker_label="Bob", text="未提交稿",
+                     audio_file="Bob/002_second/audio/1.wav", text_file="Bob/002_second/text/1.txt")
+        write_json(root / "batch_manifest.json", dict(
+            batch_id=root.name, mode="multi_target", targets=[dict(target=p.name) for p in self.targets],
+            sentences=[saved, stale],
+        ))
+        cp.save("running", [1])
+
+        # A silent cached stem lets the pending episode finish without loading any models.
+        completed = Mock()
+        with patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="1"), \
+                patch.object(pipeline, "_prepare_shared_reference_clips", return_value=({}, [], [])), \
+                patch.object(multi, "media_cache_dependencies", return_value={}), \
+                patch.multiple(common, MODEL_POOL=Mock(), media_cache_hit=Mock(return_value=self.root),
+                               load_media_cache=Mock(return_value=dict(target_duration=1, pre_singing_spans=[])),
+                               load_mono=Mock(return_value=np.zeros(16000).view(Samples))), \
+                self.assertLogs(common.LOGGER, level="WARNING"):
+            result = pipeline.run_multi_many(roles, self.targets, resume_batch_dir=root, on_episode_complete=completed)
+        completed.assert_called_once()
+        self.assertEqual(completed.call_args.args[0]["episode_index"], 2)
+        self.assertFalse(pending.exists())
+        restored, = read_json(result.manifest_path)["sentences"]
+        self.assertEqual((restored["target_index"], restored["text"]), (1, saved["text"]))
+        child, = read_json(episode / "manifest.json")["sentences"]
+        self.assertEqual((child["text"], child["text_file"]), (saved["text"], row["text_file"]))
+        self.assertEqual((episode / row["text_file"]).read_text(encoding="utf-8"), saved["text"])
+        with (episode / "manifest.csv").open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual([r["text"] for r in csv.DictReader(stream)], [saved["text"]])
+        self.assertEqual((episode / "transcript.srt").read_text(encoding="utf-8").splitlines(),
+                         ["1", "00:00:00,000 --> 00:00:01,000", saved["text"]])
+        with zipfile.ZipFile(result.archive_path) as archive:
+            self.assertEqual(archive.read(saved["text_file"]).decode(), saved["text"])
+
+    def test_desktop_zip_resume_publishes_staged_snapshot_before_archiving(self):
+        cp = self.checkpoint("zero_ref")
+        staging = cp.directory / "_reorg_staging"
+        snapshot = staging / "_snapshot"
+        snapshot.mkdir(parents=True)
+        cp.save("finalizing", [1, 2], destination=snapshot, ready=True)
+        manifest = dict(batch_id=cp.directory.name, mode="zero_ref", sentences=[],
+                        targets=[{"target": p.name} for p in self.targets])
+        write_json(snapshot / "batch_manifest.json", manifest)
+        (snapshot / "batch_manifest.csv").touch()
+        (snapshot / "batch_transcript.srt").touch()
+        write_json(staging / "_publish.json", {"prefix": ".", "old": [], "new": []})
+        request = self.root / "resume.json"
+        write_json(request, {"resume_batch_dir": str(cp.directory), "output_root": str(self.root)})
+        with patch.object(sys, "path", sys.path.copy()), patch.object(sys, "argv", ["desktop_worker", str(request)]), \
+                patch.dict(os.environ), patch.dict(sys.modules, {"extractor.pipeline": None}):
+            import desktop_worker
+            with patch.object(desktop_worker, "emit") as emit, \
+                    patch.object(s07_export, "recover_batch_checkpoint", wraps=s07_export.recover_batch_checkpoint) as recover:
+                self.assertEqual(desktop_worker.main(), 0, emit.call_args)
+            recover.assert_called_once_with(cp.directory)
+        self.assertFalse(staging.exists())
+        with zipfile.ZipFile(cp.directory.with_suffix(".zip")) as archive:
+            self.assertEqual(json.loads(archive.read("batch_manifest.json")), manifest)
 
     def test_zip_replace_failure_preserves_finalizing_and_resumes(self):
         directory = self.root / new_batch_id()
@@ -400,6 +1262,13 @@ class CheckpointTests(Workspace):
         self.assertEqual(state["status"], "finalizing")
         self.assertEqual(state["completed_indexes"], [1, 2])
 
+        unrelated = self.root / "someone_else.zip"
+        unrelated.write_bytes(previous)
+        with self.assertRaisesRegex(FileExistsError, "拒绝覆盖"):
+            s07_export.write_batch_archive(directory, unrelated)
+        self.assertEqual(unrelated.read_bytes(), previous)
+        self.assertEqual(read_json(directory / "batch_state.json"), state)
+
         pipeline.run.reset_mock()
         result = pipeline.run_many([self.ref], self.targets, resume_batch_dir=directory)
         pipeline.run.assert_not_called()
@@ -408,6 +1277,81 @@ class CheckpointTests(Workspace):
             self.assertNotIn("previous.txt", archive.namelist())
             self.assertEqual(archive.read("batch_manifest.json"), result.manifest_path.read_bytes())
         self.assertEqual(read_json(directory / "batch_state.json")["status"], "completed")
+
+    def _multi_export_pipeline(self, acoustic_spans, review_spans=()):
+        from extractor import audio_mastering
+        from extractor.stages import dual_track, s04_features
+
+        class Pipeline(multi.MultiSpeakerMethods, s01_media.S01MediaMethods):
+            device = "cpu"
+
+        pipeline = Pipeline()
+        pipeline.options = self.options
+        self.options.use_stt = self.options.use_shot_boundaries = False
+        roles = [common.TargetRoleSpec("Alice", (self.ref,)), common.TargetRoleSpec("Bob", (self.targets[1],))]
+        clips = {role.name: (role.references, role.references) for role in roles}
+        pipeline._prepare_shared_reference_clips = Mock(return_value=(clips, [], []))
+        pipeline._merge_short_silence_same_speaker = Mock(return_value=acoustic_spans)
+        pipeline._split_micro_window_changes = Mock(return_value=acoustic_spans)
+        pipeline._invalidate_changed_tail_scorer = Mock()
+        pipeline._finish_transcripts = Mock()
+        pipeline._write_outputs = Mock(return_value=(None, None, None))
+        vad = [[s.start, s.end] for s in acoustic_spans]
+        cache = dict(target_duration=5, initial_vad=vad, raw_initial_vad=[], detector_spans=vad, pre_singing_spans=[])
+        wave = (.05 * np.sin(2 * np.pi * 220 * np.arange(80000) / 16000)).astype(np.float32).view(Samples)
+        stem = self.root / "target_vocals.wav"
+        sf.write(str(stem), np.asarray(wave), 16000)
+        enter = self.stack.enter_context
+        enter(patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="1"))
+        enter(patch.object(multi, "media_cache_dependencies", return_value={}))
+        enter(patch.multiple(common, media_cache_hit=Mock(return_value=self.root), load_media_cache=Mock(return_value=cache),
+                             load_mono=Mock(return_value=wave), MODEL_POOL=Mock(), FunASRTools=Mock(),
+                             DualSpeakerVerifier=Mock(), PitchRegisterGuard=Mock(), SubtitleJoinGuard=Mock()))
+        enter(patch.object(s04_features.FrameFeatureStage, "run", return_value=ExitStack()))
+        enter(patch.object(dual_track, "run_tracks", return_value=SimpleNamespace(accepted=[], review_spans=review_spans)))
+        enter(patch.object(audio_mastering, "prepare_masters", return_value=(stem, None)))
+        enter(patch.object(multi, "write_batch_archive"))
+        return pipeline, roles
+
+    def test_multi_target_raw_cues_protect_padding_without_entering_remaining_sentences(self):
+        from extractor.stages import dual_track
+
+        acoustic, reviewed, raw = TimeSpan(0, 1.5), TimeSpan(3, 4.5), TimeSpan(1, 3.5)
+        pipeline, roles = self._multi_export_pipeline([acoustic], [reviewed])
+        self.options.export_all_sentences = True
+        target = self.targets[0]
+        target.with_suffix(".srt").write_bytes(b"1\n00:00:01,000 --> 00:00:03,500\noverlap\n")
+        guide = subtitles.SubtitleGuide([subtitles.SubtitleCue(1, raw.start, raw.end, "重叠对白")],
+                                        "episode.srt", aligned=True, anchors=[(0, 0), (5, 0)])
+        with patch.object(common.SubtitleGuide, "load", return_value=guide), \
+                patch.object(common.SubtitleGuide, "calibrate"), patch.object(dual_track, "cue_units", return_value=[raw]), \
+                patch.object(acoustic_qc, "apply_safe_export_padding") as pad:
+            result = pipeline.run_multi_many(roles, [target])
+        self.assertEqual(result.mode, "multi_target")
+        self.assertIn(raw, pad.call_args.kwargs["other_speech_spans"])
+        # The raw cue bridges the two clean turns with 1.5 seconds of overlapping dialogue.
+        remaining, = result.results
+        self.assertEqual([(c.start, c.end) for c in remaining.rejected], [(0, 1.5), (3, 4.5)])
+        self.assertTrue(all(c.diagnostics["remaining_sentence_export"] for c in remaining.rejected))
+
+    def test_target_plus_all_forwards_video_export_for_accepted_discovered_and_minor_speakers(self):
+        spans = [TimeSpan(0, 1.5), TimeSpan(3, 4.5)]
+        pipeline, roles = self._multi_export_pipeline(spans)
+        self.options.export_video_clips = True
+        vector = np.array([1., 0.], dtype=np.float32)
+        pipeline._prepare_discovery_pool_spans = Mock(return_value=spans)
+        pipeline._discover_remaining_speakers = Mock(return_value=[
+            multi._export_cluster(i, [span], [(vector, vector, None, None)], minor=(i == 2))
+            for i, span in enumerate(spans, 1)
+        ])
+        result = pipeline.run_multi_many(roles, [self.targets[0]], export_all_speakers=True)
+        self.assertEqual(result.mode, "target_plus_all")
+        exported = {}
+        for call in pipeline._write_outputs.call_args_list:
+            candidate, = call.args[0]
+            self.assertTrue(candidate.accepted)
+            exported[candidate.diagnostics["speaker_kind"]] = call.kwargs["export_video_override"]
+        self.assertEqual(exported, {"discovered": True, "minor": True})
 
     def test_cached_acoustic_evidence_still_checks_uncovered_subtitle_audio(self):
         from extractor.stages import dual_track, s03_guards, s04_features
@@ -441,7 +1385,8 @@ class CheckpointTests(Workspace):
         enter = self.stack.enter_context
         enter(patch.dict(os.environ, VOICE_EXTRACT_PERSIST_CACHE="1"))
         enter(patch.object(multi, "media_cache_dependencies", return_value={}))
-        enter(patch.object(common.SubtitleGuide, "load", return_value=Mock(aligned=True)))
+        guide = Mock(aligned=True)
+        enter(patch.object(common.SubtitleGuide, "load", return_value=guide))
         enter(patch.object(dual_track, "cue_units", return_value=cues))
         enter(patch.object(s04_features.FrameFeatureStage, "run", return_value=ExitStack()))
         enter(patch.multiple(
@@ -459,6 +1404,21 @@ class CheckpointTests(Workspace):
         self.assertEqual(carve.call_args.kwargs["track2_extra_singing"], [song])
         self.assertEqual(carve.call_args.kwargs["track2_extra_overlap"], [overlap])
         self.assertEqual(pipeline._discover_remaining_speakers.call_args.args[0], [covered])
+
+        # Reuse the same cached speech for preprocessing. Only aligned lyrics with detection enabled can cut it.
+        pipeline.options.use_diarization = pipeline.options.use_stt = False
+        pipeline.options.use_overlap_detector = False
+        guide.lyrics_spans.return_value = [covered]
+        pipeline._preprocess_sentences = Mock(side_effect=BeforeEmbeddings)
+        for aligned, detect, expected in ((False, True, [covered]), (True, False, [covered]), (True, True, [])):
+            with self.subTest(aligned=aligned, detect=detect):
+                guide.aligned = aligned
+                pipeline.options.use_singing_detector = detect
+                pipeline._preprocess_sentences.reset_mock()
+                with self.assertRaises(BeforeEmbeddings):
+                    pipeline.run_multi_many([], [target])
+                pipeline._preprocess_sentences.assert_called_once()
+                self.assertEqual(pipeline._preprocess_sentences.call_args.args[0], expected)
 
     def test_uvr_failure_and_silent_stem_commit_empty_episodes_and_regroup(self):
         class Pipeline(multi.MultiSpeakerMethods, s01_media.S01MediaMethods):
@@ -503,7 +1463,7 @@ class CheckpointTests(Workspace):
         clip = root / "speaker_01" / "001_first" / "audio" / "take.wav"
         clip.parent.mkdir(parents=True)
         clip.write_bytes(self.targets[0].read_bytes())
-        row = dict(speaker_kind="discovered", speaker_label="speaker_01", target_index=1,
+        row = dict(speaker_kind="discovered", speaker_label="speaker_01", target_index=1, target=self.targets[0].name,
                    audio_file=clip.relative_to(root).as_posix(), start=0, end=1, accepted=True)
         write_json(clip.parent.parent / "manifest.json", {"sentences": [dict(row, audio_file="audio/take.wav")]})
         write_json(root / "batch_manifest.json", {
@@ -535,6 +1495,41 @@ class CheckpointTests(Workspace):
                 self.assertEqual(clip.read_bytes(), self.targets[0].read_bytes())
                 self.assertFalse((speaker / "new.wav").exists())
 
+    @unittest.skipUnless(CLOUD.is_dir(), "Cloud checkout unavailable")
+    def test_cloud_notebooks_resume_archive_without_keys_and_honor_explicit_target(self):
+        state = dict(mode="zero_ref", target_count=2, status="finalizing",
+                     options=dict(asr_engine="openai_api", use_llm_correction=True))
+        for platform, field in (("colab", str.lower), ("kaggle", str.upper)):
+            with self.subTest(platform=platform):
+                path = CLOUD / "notebooks" / (platform + ".ipynb")
+                cells = ("".join(c["source"]) for c in read_json(path)["cells"] if c["cell_type"] == "code")
+                tree = ast.parse(next(src for src in cells if "def run_extraction(" in src), str(path))
+                # Exercise only the form defaults and command builders, without starting a cloud session.
+                tree.body = [n for n in tree.body if (isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant))
+                             or (isinstance(n, ast.FunctionDef) and n.name in {"load_batch_options", "run_extraction"})]
+                helpers = SimpleNamespace(runtime_python=lambda _: sys.executable, runtime_env=lambda *_: {},
+                                          run_live=Mock())
+                env = dict(REPO_DIR=CLOUD, TEMP_BASE=self.root, output_dir=self.root, audio_dir=self.root,
+                           ref_dir=None, negative_dir=None, helpers=helpers, Path=Path, json=json, shlex=shlex,
+                           argparse=argparse, importlib=importlib, print=Mock(),
+                           require_secret=Mock(side_effect=AssertionError("unexpected cloud key request")))
+                exec(compile(tree, str(path), "exec"), env)
+                env[field("dry_run")] = True
+                env[field("extra_args")] = "--target ep01.mkv"
+                env["run_extraction"]()
+                cmd = helpers.run_live.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--target") + 1], "ep01.mkv")
+                self.assertNotIn("--audio-dir", cmd)
+
+                write_json(self.root / "batch_state.json", state)
+                self.assertFalse(env["load_batch_options"](self.root)[1])
+                write_json(self.root / "batch_state.json", dict(state, archive_ready=True))
+                env[field("resume_batch_dir")] = str(self.root)
+                env[field("extra_args")] = ""
+                env["run_extraction"]()
+                self.assertIn("--resume", helpers.run_live.call_args.args[0])
+                env["require_secret"].assert_not_called()
+
     @unittest.skipUnless((CLOUD / "run.py").is_file(), "Cloud checkout unavailable")
     def test_cloud_resume_replays_journal_and_accepts_only_one_uncommitted_episode(self):
         cp = self.checkpoint("zero_ref")
@@ -542,7 +1537,7 @@ class CheckpointTests(Workspace):
         staging = root / "_reorg_staging"
         snapshot = staging / "_snapshot"
         cp.save("running", [1])
-        self.stage_speaker_replacement(cp)
+        clip = self.stage_speaker_replacement(cp)
         write_json(staging / "_publish.json", {"prefix": ".", "old": ["speaker_01"], "new": ["speaker_01"]})
         cp.save("running", [1], destination=snapshot)
         write_json(snapshot / "batch_manifest.json", {
@@ -565,6 +1560,11 @@ class CheckpointTests(Workspace):
             self.assertEqual(inputs.targets, self.targets)
             self.assertFalse(inputs.single)
             self.assertEqual(options["use_diarization"], True)
+            self.assertEqual(clip.read_bytes(), self.targets[0].read_bytes())
+            self.assertTrue((staging / "speaker_01" / "new.wav").is_file())
+            self.assertTrue((staging / "_publish.json").is_file())
+            args.dry_run = False
+            cloud.resume(args)
             self.assertFalse(staging.exists())
             self.assertTrue((root / "speaker_01" / "new.wav").is_file())
             self.assertEqual(read_json(root / "batch_state.json")["completed_indexes"], [1])

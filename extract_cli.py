@@ -81,6 +81,8 @@ def main() -> int:
     parser.add_argument("--llm-api-key", default=os.environ.pop("VOICE_EXTRACT_LLM_API_KEY", ""),
                         help="推荐改用 VOICE_EXTRACT_LLM_API_KEY，避免密钥进入命令历史")
     args = parser.parse_args()
+    if args.asr_engine != "openai_api" and (args.asr_api_base_url or args.asr_api_model):
+        parser.error("使用 ASR 接口请指定 --asr-engine openai_api")
     if not 0.50 <= args.threshold <= 0.90:
         parser.error("声纹阈值应在 0.50 到 0.90 之间")
     if args.silence_min < 0.0 or args.silence_max < args.silence_min:
@@ -93,23 +95,26 @@ def main() -> int:
         print(f"[{value * 100:5.1f}%] {message}", flush=True)
         feedback.progress(value, message)
 
-    options = PipelineOptions(
-        stt_language=args.language,
-        asr_engine=args.asr_engine,
-        asr_model=args.asr_model or "whisper_turbo",
-        asr_model_path=args.asr_model_path,
-        use_llm_correction=args.llm_correct,
-        speaker_threshold=args.threshold,
-        silence_min_seconds=args.silence_min,
-        silence_split_seconds=args.silence_max,
-        silence_max_seconds=args.silence_max,
-        use_overlap_detector=not args.no_overlap,
-        use_singing_detector=not args.no_singing,
-        export_all_sentences=args.all_sentences,
-        branch_validation=args.branch_validation,
-        export_video_clips=args.video_segments,
-        export_sample_rate=args.export_sample_rate,
-    )
+    try:
+        options = PipelineOptions(
+            stt_language=args.language,
+            asr_engine=args.asr_engine,
+            asr_model=args.asr_model or "",
+            asr_model_path=args.asr_model_path,
+            use_llm_correction=args.llm_correct,
+            speaker_threshold=args.threshold,
+            silence_min_seconds=args.silence_min,
+            silence_split_seconds=args.silence_max,
+            silence_max_seconds=args.silence_max,
+            use_overlap_detector=not args.no_overlap,
+            use_singing_detector=not args.no_singing,
+            export_all_sentences=args.all_sentences,
+            branch_validation=args.branch_validation,
+            export_video_clips=args.video_segments,
+            export_sample_rate=args.export_sample_rate,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     batch_id = new_batch_id()
     install = Path(os.environ.get('VOICE_EXTRACT_INSTALL_ROOT') or (ROOT.parent if ROOT.name == 'resource' else ROOT))
     feedback = BatchFeedback(install / 'logs', OUTPUT_ROOT / batch_id, {

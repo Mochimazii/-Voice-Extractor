@@ -69,7 +69,8 @@ def select_golden(records, features):
         qc = row.get('acoustic_qc') or {}
         acoustic = row.get('curation_features') or {}
         reasons = []
-        if not row.get('valid_text') or row.get('label') != 'correct':
+        reviewed = row.get('human_reviewed', not row.get('auto_trusted'))
+        if reviewed is not True or not row.get('valid_text') or row.get('label') != 'correct':
             reasons.append('not_reviewed_complete_sentence')
         duration = row.get('duration_seconds')
         if not finite(duration) or not 3.5 <= duration <= 7.5:
