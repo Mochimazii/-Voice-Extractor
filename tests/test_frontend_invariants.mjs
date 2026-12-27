@@ -2,11 +2,22 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const web = new URL("../launcher/web/", import.meta.url);
+const webRoot = fileURLToPath(web);
+function* webScripts(dir = "") {
+  for (const entry of readdirSync(join(webRoot, dir), { withFileTypes: true })) {
+    const file = dir + entry.name;
+    if (entry.isDirectory()) yield* webScripts(file + "/");
+    else if (entry.isFile() && file.endsWith(".js")) yield file;
+  }
+}
+
 const sources = new Map();
-for (const file of readdirSync(web).filter((f) => f.endsWith(".js")).sort()) {
-  const source = readFileSync(new URL(file, web), "utf8");
+for (const file of [...webScripts()].sort()) {
+  const source = readFileSync(join(webRoot, file), "utf8");
   // 通过 stdin 指定 ESM，兼容没有 package.json、默认按 CommonJS 解释 .js 的 Node。
   const result = spawnSync(process.execPath, ["--check", "--input-type=module"], {
     input: source, encoding: "utf8", windowsHide: true,
@@ -228,17 +239,99 @@ globalThis.window = Object.assign(new Control(), {
   requestAnimationFrame: () => ++timer, cancelAnimationFrame() {},
 });
 
+// 先跳过注释并把字面量作为整体读取，避免把文案、正则或模板正文里的 import 当成依赖。
+// 模板的 ${...} 内仍是 JS 表达式，可能包含真正的动态 import。
+function* moduleTokens(source) {
+  const token = /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[$\p{ID_Continue}]+|\+\+|--|\S/gu;
+  const regexp = /\/(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+\/[a-z]*/y;
+  const template = /(?:\\[\s\S]|[^`\\$]|\$(?!\{))*(?:`|\$\{)/y;
+  const interpolations = [];
+  let depth = 0, canStartRegexp = true;
+  for (let match; (match = token.exec(source));) {
+    const { index } = match;
+    let [text] = match;
+    if (text.startsWith("//") || text.startsWith("/*")) continue;
+    if (text === "/" && canStartRegexp) {
+      regexp.lastIndex = index;
+      if (regexp.test(source)) {
+        token.lastIndex = regexp.lastIndex;
+        text = "/regexp/";
+      }
+    } else if (text === "`" || (text === "}" && interpolations.at(-1) === depth)) {
+      if (text === "}") interpolations.pop();
+      template.lastIndex = token.lastIndex;
+      const [chunk] = template.exec(source);
+      token.lastIndex = template.lastIndex;
+      text = chunk.endsWith("${") ? "${" : "`";
+      if (text === "${") interpolations.push(depth);
+    } else if (text === "{") depth++;
+    else if (text === "}") depth--;
+    canStartRegexp = /^(?:[({[=,:;!&|?+*%~^<>/-]|\$\{|return|throw|case|typeof|void|delete|yield|await|in|of|instanceof)$/.test(text);
+    yield { text, index };
+  }
+}
+
+const relativeSpecifier = /^["']\.\.?\//;
+function moduleKey(file, spec) {
+  return decodeURIComponent(new URL(spec, "https://ve.local/" + file).pathname.slice(1));
+}
+
+function rewriteImports(file, source) {
+  const tokens = [...moduleTokens(source)];
+  let result = "", end = 0;
+  for (const [i, { text, index }] of tokens.entries()) {
+    if (!relativeSpecifier.test(text)) continue;
+    const prev = tokens[i - 1]?.text, before = tokens[i - 2]?.text, third = tokens[i - 3]?.text;
+    const from = prev === "from" && (before === "}" || before === "*" || third === "import" || third === "as");
+    const sideEffect = prev === "import" && before !== ".";
+    // 只重写完整的字面量参数，跳过 obj.import(...) 和 import("./" + name)。
+    const dynamic = prev === "(" && before === "import" && third !== "." && [")", ","].includes(tokens[i + 1]?.text);
+    if (!from && !sideEffect && !dynamic) continue;
+    const dependency = moduleKey(file, text.slice(1, -1));
+    result += source.slice(end, index) + JSON.stringify(moduleUrl(dependency));
+    end = index + text.length;
+  }
+  return result + source.slice(end);
+}
+
+// 所有入口和子模块必须复用同一个 URL，否则 WaveformDeck 的原型补丁只对部分视图生效。
+const resolvedModuleUrls = new Map();
+const resolvingModules = new Set();
+function cacheModuleUrl(file, url) {
+  if (resolvedModuleUrls.has(file) && resolvedModuleUrls.get(file) !== url) {
+    throw new Error("同一前端模块有不同的加载地址，请先注册带接入点的入口：" + file);
+  }
+  resolvedModuleUrls.set(file, url);
+  return url;
+}
+
 // 在内存中重定向相对 import，给控制器增加私有状态和操作的测试入口。
 // 除应用自启动外，保留原始模块的全部逻辑。接口移动时明确指出失效的接入点。
 function moduleUrl(file, edits = []) {
+  if (!edits.length && resolvedModuleUrls.has(file)) return resolvedModuleUrls.get(file);
+  if (resolvingModules.has(file)) {
+    throw new Error("前端模块循环依赖：" + [...resolvingModules, file].join(" -> "));
+  }
   let source = sources.get(file);
   assert.ok(source, "缺少 launcher/web/" + file);
   for (const [anchor, replacement] of edits) {
+    // 旧入口显式传入的模块 URL 也只替换真正的模块引用。
+    if (relativeSpecifier.test(anchor)) {
+      cacheModuleUrl(moduleKey(file, anchor.slice(1, -1)), JSON.parse(replacement));
+      continue;
+    }
     assert.equal(source.split(anchor).length, 2, file + " 中需要唯一的接入点 " + anchor);
     source = source.replace(anchor, () => replacement);
   }
-  return "data:text/javascript;base64," +
-    Buffer.from(source + "\n//# sourceURL=launcher/web/" + file + "\n").toString("base64");
+  resolvingModules.add(file);
+  try {
+    source = rewriteImports(file, source);
+    const url = "data:text/javascript;base64," +
+      Buffer.from(source + "\n//# sourceURL=launcher/web/" + file + "\n").toString("base64");
+    return cacheModuleUrl(file, url);
+  } finally {
+    resolvingModules.delete(file);
+  }
 }
 const waveUrl = moduleUrl("waveform.js");
 const { WaveformDeck, computeKeepSegments } = await import(waveUrl);
