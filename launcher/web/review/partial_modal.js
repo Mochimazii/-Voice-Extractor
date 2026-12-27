@@ -1,93 +1,12 @@
 /**
  * Voice Extractor Studio — Partial Contamination Excision Modal & Bounds Controller
- * Extracted from launcher/web/review.js (L6089-L6141, L6694-L6923).
- *
- * Named exports:
- * - segEffectiveBounds(seg, rev, deck?) -> { dur: number, effStart: number, effEnd: number }
- * - countValidKeepSegments(dur, intervals, effStart?, effEnd?, minKeepSegmentSec?) -> number
- * - countManualPartialTextParts(text) -> number
- * - createPartialModalController(deps) -> {
- *     segEffectiveBounds,
- *     countValidKeepSegments,
- *     countManualPartialTextParts,
- *     warnIfPartialTextCountMismatch,
- *     openPartialModal,
- *   }
- *
- * Exact `deps` contract for `createPartialModalController(deps)` (all required):
- * - state {Object}
- *     Shared mutable review view state object (must be passed by reference):
- *       - reads:  currentBatch, detailReqSeq, reviews, transcriptDraftSeq, manualEditSeqBySeg (Map)
- *       - writes: reviews[ordStr], transcriptDraftSeq, transcriptDraftOrd, manualEditSeqBySeg.set(...)
- * - deck {Object}
- *     WaveformDeck instance providing:
- *       - path: string
- *       - duration: number
- *       - effectiveStart(): number
- *       - effectiveEnd(): number
- *       - setIntervals(intervals: Array<[number, number]>): void
- * - toast {Object}
- *     Toast notification service:
- *       - info(message: string): void
- *       - warn(message: string, durationMs?: number): void
- *       - error(message: string): void
- * - modal {Object}
- *     Modal dialog service:
- *       - open(options: Object): { close(): void } | null
- *       - isLocked?(): boolean
- *       - close?(): void
- * - escapeHtml {(value: unknown) => string}
- * - getIntervals {(review: Object | null | undefined) => Array<[number, number]>}
- *     Maps to `_getIntervals` in review.js.
- * - trackReviewModal {(closeFn: () => void) => (() => void)}
- *     Maps to `_trackReviewModal` in review.js.
- * - isReviewModalStale {(modalBatch: string, modalDetailGen: number, closeFn?: () => void) => boolean}
- *     Maps to `_isReviewModalStale` in review.js.
- * - isInteractionLocked {() => boolean}
- *     Maps to `_isInteractionLocked` in review.js.
- * - isSpeakerAttributionView {() => boolean}
- *     Maps to `_isSpeakerAttributionView` in review.js.
- * - isSeedBlockedLabel {(label: string | null | undefined) => boolean}
- *     Maps to `_isSeedBlockedLabel` in review.js.
- * - setToolMode {(mode: "mark" | "span" | null) => void}
- *     Maps to `_setToolMode` in review.js.
- * - pushUndo {(ordinals: Array<string | number>, options?: { includeSeedState?: boolean }) => void}
- *     Maps to `_pushUndo` in review.js.
- * - sttEditSignature {(rev: Object | null | undefined) => string}
- *     Maps to `_sttEditSignature` in review.js.
- * - sttEditSigMatches {(localSig: string, eventSig: unknown) => boolean}
- *     Maps to `_sttEditSigMatches` in review.js.
- * - restoreAutoSeedIfNeeded {(seg: Object, ordStr: string) => void}
- *     Maps to `_restoreAutoSeedIfNeeded` in review.js.
- * - markReviewDirty {(ords?: string | number | Array<string | number> | Set<number> | null) => number}
- *     Maps to `_markReviewDirty` in review.js.
- * - segSttKey {(seg: Object | null | undefined, batchId?: string) => string}
- *     Maps to `_segSttKey` in review.js.
- * - clearManualTranscriptTracking {(ordNum: number, options?: { fields?: string[] | null }) => void}
- *     Maps to `_clearManualTranscriptTracking` in review.js.
- * - scheduleAutoEditStt {(seg: Object, options?: { delayMs?: number }) => void}
- *     Maps to `_scheduleAutoEditStt` in review.js.
- * - cancelAutoEditStt {(segOrKey: Object | string) => void}
- *     Maps to `_cancelAutoEditStt` in review.js.
- * - clearPendingEditSttState {(seg: Object | null | undefined) => void}
- *     Maps to `_clearPendingEditSttState` in review.js.
- * - markManualTextDirty {(ord: number | string, dirtySeq?: number) => void}
- *     Maps to `_markManualTextDirty` in review.js.
- * - rebuildFiltered {(keepScroll?: boolean) => void}
- *     Maps to `_rebuildFiltered` in review.js.
- * - renderDeck {() => void}
- *     Maps to `_renderDeck` in review.js.
- * - updateSeedStats {() => void}
- *     Maps to `_updateSeedStats` in review.js.
- * - scheduleSaveReviews {(delayMs?: number) => void}
- *     Maps to `scheduleSaveReviews` in review.js.
  */
 
 import { computeKeepSegments, hasValidKeepSegment, mergeIntervals } from "../waveform.js";
 
 const DEFAULT_MIN_KEEP_SEGMENT_SEC = 0.35;
 
-function _round4(v) {
+function round4(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return 0;
   const rounded = Number(n.toFixed(4));
@@ -130,45 +49,16 @@ export function countManualPartialTextParts(text) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed) return 0;
   const norm = trimmed.replace(/；；/g, ";;");
-  if (norm.includes(";;")) {
-    return norm.split(";;").length;
-  }
+  if (norm.includes(";;")) return norm.split(";;").length;
   return trimmed
     .split(/\r\n|\r|\n/)
     .map((line) => line.trim())
     .filter(Boolean).length;
 }
 
-export function createPartialModalController(deps) {
-  const {
-    state,
-    deck,
-    toast,
-    modal,
-    escapeHtml,
-    getIntervals,
-    trackReviewModal,
-    isReviewModalStale,
-    isInteractionLocked,
-    isSpeakerAttributionView,
-    isSeedBlockedLabel,
-    setToolMode,
-    pushUndo,
-    sttEditSignature,
-    sttEditSigMatches,
-    restoreAutoSeedIfNeeded,
-    markReviewDirty,
-    segSttKey,
-    clearManualTranscriptTracking,
-    scheduleAutoEditStt,
-    cancelAutoEditStt,
-    clearPendingEditSttState,
-    markManualTextDirty,
-    rebuildFiltered,
-    renderDeck,
-    updateSeedStats,
-    scheduleSaveReviews,
-  } = deps;
+export function createPartialModalController(svc) {
+  const { state, deck, ctx } = svc;
+  const { toast, modal, escapeHtml } = ctx;
 
   function boundSegEffectiveBounds(seg, rev, deckOverride = deck) {
     return segEffectiveBounds(seg, rev, deckOverride);
@@ -193,17 +83,13 @@ export function createPartialModalController(deps) {
   async function openPartialModal(seg, prev) {
     const modalBatch = state.currentBatch;
     const modalDetailGen = state.detailReqSeq;
-    const existing = getIntervals(prev);
+    const existing = svc.getIntervals(prev);
     const initialIntervalEntries = existing
       .filter((pair) => Array.isArray(pair) && pair.length >= 2)
       .map(([a, b]) => {
         const na = Number(a);
         const nb = Number(b);
-        return {
-          pair: [na, nb],
-          startText: na.toFixed(2),
-          endText: nb.toFixed(2),
-        };
+        return { pair: [na, nb], startText: na.toFixed(2), endText: nb.toFixed(2) };
       })
       .filter((item) => Number.isFinite(item.pair[0]) && Number.isFinite(item.pair[1]) && item.pair[1] > item.pair[0]);
     const defaultVal = initialIntervalEntries.map((item) => `${item.startText}-${item.endText}`).join("; ");
@@ -212,13 +98,13 @@ export function createPartialModalController(deps) {
     let initialText = normPartialText(prev?.partial_text);
     const hadAutoPartial = Boolean(prev?.partial_stt_auto);
     let modalHandle = null;
-    const untrackModal = trackReviewModal(() => {
+    const untrackModal = svc.cmd.trackModal(() => {
       if (modalHandle?.close) modalHandle.close();
       else if (!modal.isLocked?.()) modal.close?.();
     });
 
     modalHandle = modal.open({
-      title: `标记部分混入 #${String(seg.ordinal).padStart(3, "0")}`,
+      title: `标记部分混入 #${svc.padOrd(seg.ordinal)}`,
       bodyHtml: `
         <label style="font-size:12px;font-weight:550;">污染区间</label>
         <input class="input mono" id="pm-intervals" type="text" value="${escapeHtml(defaultVal)}" placeholder="0.50-1.20; 2.80-3.40" />
@@ -230,9 +116,9 @@ export function createPartialModalController(deps) {
           label: "改用波形拖拽标记",
           className: "btn-ghost",
           onClick: ({ close }) => {
-            if (isReviewModalStale(modalBatch, modalDetailGen, close)) return;
+            if (svc.cmd.isModalStale(modalBatch, modalDetailGen, close)) return;
             close();
-            setToolMode(null);
+            svc.ops.setToolMode(null);
             toast.info("直接在波形上按住鼠标左键拖拽即可标记红色混入区间");
           },
         },
@@ -241,8 +127,8 @@ export function createPartialModalController(deps) {
           label: "应用标记",
           className: "btn-primary",
           onClick: ({ body, close }) => {
-            if (isInteractionLocked()) return;
-            if (isReviewModalStale(modalBatch, modalDetailGen, close)) return;
+            if (svc.cmd.isInteractionLocked()) return;
+            if (svc.cmd.isModalStale(modalBatch, modalDetailGen, close)) return;
             const raw = body.querySelector("#pm-intervals").value.trim();
             const pText = normPartialText(body.querySelector("#pm-text").value);
             if (!raw) {
@@ -260,12 +146,7 @@ export function createPartialModalController(deps) {
                 toast.error(`区间格式无效：${part}`);
                 return;
               }
-              parsedTokens.push({
-                startText: m[1],
-                endText: m[2],
-                a: Number(m[1]),
-                b: Number(m[2]),
-              });
+              parsedTokens.push({ startText: m[1], endText: m[2], a: Number(m[1]), b: Number(m[2]) });
             }
             const intervalsInputUnchanged =
               initialIntervalEntries.length > 0 &&
@@ -301,24 +182,20 @@ export function createPartialModalController(deps) {
             }
             if (!hasValidKeepSegment(checkDur, merged, effStart, effEnd)) {
               toast.error(
-                isSpeakerAttributionView()
+                svc.isSpeakerAttributionView()
                   ? "保留段不足 0.35 秒或覆盖了整句，请改标重叠或跳过"
                   : "保留段不足 0.35 秒或覆盖了整句，请改选 [2] 非目标"
               );
               return;
             }
-            const prevIntervalsNorm =
-              prevLive.label === "partial"
-                ? getIntervals(prevLive)
-                    .filter((pair) => Array.isArray(pair) && pair.length >= 2)
-                    .map(([a, b]) => [_round4(a), _round4(b)])
-                    .filter(([a, b]) => b > a)
-                    .sort((x, y) => x[0] - y[0] || x[1] - y[1])
-                : [];
-            const nextIntervalsNorm = merged
-              .map(([a, b]) => [_round4(a), _round4(b)])
-              .filter(([a, b]) => b > a)
-              .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+            const normIntervals = (list) =>
+              list
+                .filter((pair) => Array.isArray(pair) && pair.length >= 2)
+                .map(([a, b]) => [round4(a), round4(b)])
+                .filter(([a, b]) => b > a)
+                .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+            const prevIntervalsNorm = prevLive.label === "partial" ? normIntervals(svc.getIntervals(prevLive)) : [];
+            const nextIntervalsNorm = normIntervals(merged);
             const intervalsChanged =
               prevLive.label !== "partial" ||
               JSON.stringify(prevIntervalsNorm) !== JSON.stringify(nextIntervalsNorm);
@@ -330,15 +207,12 @@ export function createPartialModalController(deps) {
             const trimmedPText = pText.trim();
             const dropStalePartialText = intervalsChanged && !textEdited;
             const unchangedAutoPartial =
-              !intervalsChanged &&
-              !textEdited &&
-              hadAutoPartial &&
-              Boolean(prevLive.partial_stt_auto);
+              !intervalsChanged && !textEdited && hadAutoPartial && Boolean(prevLive.partial_stt_auto);
             const effectivePartialText = dropStalePartialText || trimmedPText === "" ? "" : pText;
             const effectiveTrimmedText = effectivePartialText.trim();
 
-            const wasSeedBlocked = isSeedBlockedLabel(prevLive.label);
-            pushUndo([ordStr], { includeSeedState: wasSeedBlocked });
+            const wasSeedBlocked = svc.seed.isSeedBlockedLabel(prevLive.label);
+            svc.undo.pushUndo([ordStr], { includeSeedState: wasSeedBlocked });
             const keepManualRevisedText = prevLive.revised_text !== undefined && !prevLive.boundary_stt_auto;
             const nextReview = {
               ...(keepManualRevisedText ? { revised_text: prevLive.revised_text } : {}),
@@ -352,56 +226,60 @@ export function createPartialModalController(deps) {
               partial_start: merged[0][0],
               partial_end: merged[0][1],
             };
-            if (unchangedAutoPartial) {
-              nextReview.partial_stt_auto = true;
-            }
+            if (unchangedAutoPartial) nextReview.partial_stt_auto = true;
             if (!intervalsChanged && !textEdited && !dropStalePartialText && Array.isArray(prevLive.partial_texts)) {
               nextReview.partial_texts = JSON.parse(JSON.stringify(prevLive.partial_texts));
             }
-            const nextReviewSig = sttEditSignature(nextReview);
+            const nextReviewSig = svc.stt.editSignature(nextReview);
             if (!intervalsChanged && nextReviewSig) {
-              if (unchangedAutoPartial && prevLive.stt_edit_sig && sttEditSigMatches(nextReviewSig, prevLive.stt_edit_sig)) {
+              if (
+                unchangedAutoPartial &&
+                prevLive.stt_edit_sig &&
+                svc.stt.editSigMatches(nextReviewSig, prevLive.stt_edit_sig)
+              ) {
                 nextReview.stt_edit_sig = prevLive.stt_edit_sig;
               }
-              if (prevLive.language && prevLive.language_sig && sttEditSigMatches(nextReviewSig, prevLive.language_sig)) {
+              if (
+                prevLive.language &&
+                prevLive.language_sig &&
+                svc.stt.editSigMatches(nextReviewSig, prevLive.language_sig)
+              ) {
                 nextReview.language = prevLive.language;
                 nextReview.language_sig = prevLive.language_sig;
               }
             }
             state.reviews[ordStr] = nextReview;
-            if (wasSeedBlocked) {
-              restoreAutoSeedIfNeeded(seg, ordStr);
-            }
-            const partialDirtySeq = markReviewDirty(seg.ordinal);
+            if (wasSeedBlocked) svc.seed.restoreAutoSeedIfNeeded(seg, ordStr);
+            const partialDirtySeq = svc.sync.markDirty(seg.ordinal);
 
             const ordNum = Number(seg.ordinal);
-            const segKey = segSttKey(seg);
+            const segKey = svc.stt.segKey(seg);
+            const recordManualPartialEdit = () => {
+              const draftSeq = svc.sync.recordTranscriptDraft(seg.ordinal);
+              if (segKey) svc.stt.recordManualEdit(segKey, draftSeq);
+              svc.sync.markManualTextDirty(ordNum, partialDirtySeq);
+            };
+
             if (dropStalePartialText || (intervalsChanged && effectiveTrimmedText === "")) {
-              clearManualTranscriptTracking(ordNum, { fields: ["partial_text"] });
-              scheduleAutoEditStt(seg);
+              svc.sync.clearManualTranscriptTracking(ordNum, { fields: ["partial_text"] });
+              svc.stt.scheduleAutoEdit(seg);
             } else if (effectiveTrimmedText !== "" && !unchangedAutoPartial) {
-              cancelAutoEditStt(segKey || seg);
-              clearPendingEditSttState(seg);
-              state.transcriptDraftSeq += 1;
-              state.transcriptDraftOrd = seg.ordinal;
-              if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
-              markManualTextDirty(ordNum, partialDirtySeq);
+              svc.stt.cancelAuto(segKey || seg);
+              svc.stt.clearPendingEdit(seg);
+              recordManualPartialEdit();
             } else if (!intervalsChanged && effectiveTrimmedText === "") {
-              cancelAutoEditStt(segKey || seg);
-              clearPendingEditSttState(seg);
+              svc.stt.cancelAuto(segKey || seg);
+              svc.stt.clearPendingEdit(seg);
               if (textEdited && String(prevLive.partial_text ?? "").trim() !== "") {
-                state.transcriptDraftSeq += 1;
-                state.transcriptDraftOrd = seg.ordinal;
-                if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
-                markManualTextDirty(ordNum, partialDirtySeq);
+                recordManualPartialEdit();
               }
             }
 
             deck.setIntervals(merged);
-            rebuildFiltered(true);
-            renderDeck();
-            if (wasSeedBlocked) updateSeedStats();
-            scheduleSaveReviews(150);
+            svc.list.rebuildFiltered(true);
+            svc.deckView.renderDeck();
+            if (wasSeedBlocked) svc.seed.updateSeedStats();
+            svc.sync.scheduleSave(150);
             close();
             warnIfPartialTextCountMismatch(nextReview, checkDur, merged, effStart, effEnd);
           },

@@ -1,25 +1,47 @@
 /**
- * 多批次合并导出。每个审听视图创建一个控制器，导出进度事件仍由视图统一处理。
- *
- * createCorpusMergeController(deps) → { openCorpusMergeModal(): Promise<void> }
- * deps 使用视图的原对象和回调：
- *   container: 审听视图根元素，提供 querySelector(selector)
- *   state: 读写 batches、exportBusy，读取 currentBatch、detail?.default_speaker_name
- *   store: 读取 settings.export_fade_ms、settings.export_pad_ms
- *   api: get(path) → Promise<批次数组>，post(path, payload) → Promise<路径、取消值或合并响应>
- *   toast: info(message)、warn(message)、error(message, durationMs?)
- *   modal: open({ title, size, bodyHtml, onMount, footerButtons })，回调接收 { body, close }
- *   escapeHtml(value) → string
- *   batchModeLabels: 批次模式到显示名称的映射（BATCH_MODE_LABELS）
- *   regroupPendingHint: 待人物重整提示文案（REGROUP_PENDING_HINT）
- *   isMinorSpeakerLabel(label, kind) → boolean
- *   buildMsOptions(presets, rawVal, fallback) → string
- *   isInteractionLocked() → boolean
- *   acquireActionLock() → 释放锁的无参函数
- *   flushPendingSave() → Promise<boolean>
- *   syncSegmentOpButtons() → void
- *   setExportProgress(visible, progress, message) → void
+ * Voice Extractor Studio — Multi-Batch Corpus Mastering & Merge Modal Controller
  */
+
+import { buildMsOptions } from "./export_panel.js";
+
+function buildExportableStatusMeta(item, { denom, withChecked = false, emptyTitle, fallbackTitle }) {
+  const accepted = Math.max(0, Number(item.accepted_count ?? 0) || 0);
+  const totalDenom = denom !== undefined ? denom : accepted;
+  const hasReview = Boolean(item.has_review);
+  const expReviewed =
+    item.exportable_reviewed_count !== undefined && item.exportable_reviewed_count !== null
+      ? Math.max(0, Number(item.exportable_reviewed_count) || 0)
+      : hasReview
+      ? accepted
+      : 0;
+  const expCount =
+    item.exportable_count !== undefined && item.exportable_count !== null
+      ? Math.max(0, Number(item.exportable_count) || 0)
+      : hasReview
+      ? expReviewed
+      : accepted;
+
+  const base = (checked, disabled, estCount, trustFallback, statusCls, statusText, statusTitle = "") => ({
+    ...(withChecked ? { checked } : {}),
+    disabled,
+    estCount,
+    trustFallback,
+    statusCls,
+    statusText,
+    statusTitle,
+  });
+
+  if (hasReview && expReviewed > 0) {
+    return base(true, false, expReviewed, false, "is-reviewed", `已审 ${expReviewed}/${totalDenom}句`);
+  }
+  if (!hasReview && expCount > 0) {
+    return base(false, false, expCount, true, "is-fallback", `未审 · 信任主输出 ${expCount}句`, fallbackTitle);
+  }
+  if (hasReview && expReviewed === 0) {
+    return base(false, true, 0, false, "is-empty", "已全排除 0句", emptyTitle);
+  }
+  return base(false, true, 0, false, "is-empty", "无可用片段");
+}
 
 export function resolveMergeBatchMeta(b, regroupPendingHint) {
   if (b?.regroup_pending === true) {
@@ -33,121 +55,21 @@ export function resolveMergeBatchMeta(b, regroupPendingHint) {
       statusTitle: regroupPendingHint,
     };
   }
-  const accepted = Math.max(0, Number(b.accepted_count ?? 0) || 0);
-  const hasReview = Boolean(b.has_review);
-  const expReviewed =
-    b.exportable_reviewed_count !== undefined && b.exportable_reviewed_count !== null
-      ? Math.max(0, Number(b.exportable_reviewed_count) || 0)
-      : hasReview
-      ? accepted
-      : 0;
-  const expCount =
-    b.exportable_count !== undefined && b.exportable_count !== null
-      ? Math.max(0, Number(b.exportable_count) || 0)
-      : hasReview
-      ? expReviewed
-      : accepted;
-
-  if (hasReview && expReviewed > 0) {
-    return {
-      checked: true,
-      disabled: false,
-      estCount: expReviewed,
-      trustFallback: false,
-      statusCls: "is-reviewed",
-      statusText: `已审 ${expReviewed}/${accepted}句`,
-      statusTitle: "",
-    };
-  }
-  if (hasReview && expReviewed === 0) {
-    return {
-      checked: false,
-      disabled: true,
-      estCount: 0,
-      trustFallback: false,
-      statusCls: "is-empty",
-      statusText: "已全排除 0句",
-      statusTitle: "该批次已标注片段均被排除，无可导出内容",
-    };
-  }
-  if (!hasReview && expCount > 0) {
-    return {
-      checked: false,
-      disabled: false,
-      estCount: expCount,
-      trustFallback: true,
-      statusCls: "is-fallback",
-      statusText: `未审 · 信任主输出 ${expCount}句`,
-      statusTitle: "该批次尚未标注，勾选后合并时将自动按主输出导出",
-    };
-  }
-  return {
-    checked: false,
-    disabled: true,
-    estCount: 0,
-    trustFallback: false,
-    statusCls: "is-empty",
-    statusText: "无可用片段",
-    statusTitle: "",
-  };
+  return buildExportableStatusMeta(b, {
+    withChecked: true,
+    emptyTitle: "该批次已标注片段均被排除，无可导出内容",
+    fallbackTitle: "该批次尚未标注，勾选后合并时将自动按主输出导出",
+  });
 }
 
 export function resolveMergeSpeakerMeta(s) {
   const accepted = Math.max(0, Number(s.accepted_count ?? 0) || 0);
   const reviewable = Math.max(0, Number(s.reviewable_count ?? 0) || 0);
-  const denom = accepted || reviewable || 0;
-  const hasReview = Boolean(s.has_review);
-  const expReviewed =
-    s.exportable_reviewed_count !== undefined && s.exportable_reviewed_count !== null
-      ? Math.max(0, Number(s.exportable_reviewed_count) || 0)
-      : hasReview
-      ? accepted
-      : 0;
-  const expCount =
-    s.exportable_count !== undefined && s.exportable_count !== null
-      ? Math.max(0, Number(s.exportable_count) || 0)
-      : hasReview
-      ? expReviewed
-      : accepted;
-
-  if (hasReview && expReviewed > 0) {
-    return {
-      disabled: false,
-      estCount: expReviewed,
-      trustFallback: false,
-      statusCls: "is-reviewed",
-      statusText: `已审 ${expReviewed}/${denom}句`,
-      statusTitle: "",
-    };
-  }
-  if (!hasReview && expCount > 0) {
-    return {
-      disabled: false,
-      estCount: expCount,
-      trustFallback: true,
-      statusCls: "is-fallback",
-      statusText: `未审 · 信任主输出 ${expCount}句`,
-      statusTitle: "该说话人尚未标注，勾选后合并时将自动按主输出导出",
-    };
-  }
-  if (hasReview && expReviewed === 0) {
-    return {
-      disabled: true,
-      estCount: 0,
-      trustFallback: false,
-      statusCls: "is-empty",
-      statusText: "已全排除 0句",
-      statusTitle: "该说话人已标注片段均被排除，无可导出内容",
-    };
-  }
-  return {
-    disabled: true,
-    estCount: 0,
-    trustFallback: false,
-    statusCls: "is-empty",
-    statusText: "无可用片段",
-    statusTitle: "",
-  };
+  return buildExportableStatusMeta(s, {
+    denom: accepted || reviewable || 0,
+    emptyTitle: "该说话人已标注片段均被排除，无可导出内容",
+    fallbackTitle: "该说话人尚未标注，勾选后合并时将自动按主输出导出",
+  });
 }
 
 export function buildBatchSearchHaystack(b, batchModeLabels) {
@@ -157,27 +79,17 @@ export function buildBatchSearchHaystack(b, batchModeLabels) {
   const dateMatch = batchName.match(/^(\d{4})(\d{2})(\d{2})/);
   if (dateMatch) {
     const [, yyyy, mm, dd] = dateMatch;
-    parts.push(
-      `${yyyy}-${mm}-${dd}`,
-      `${yyyy}/${mm}/${dd}`,
-      `${yyyy}.${mm}.${dd}`,
-      `${mm}-${dd}`,
-      `${mm}/${dd}`,
-      `${mm}${dd}`
-    );
+    parts.push(`${yyyy}-${mm}-${dd}`, `${yyyy}/${mm}/${dd}`, `${yyyy}.${mm}.${dd}`, `${mm}-${dd}`, `${mm}/${dd}`, `${mm}${dd}`);
   }
   return parts.join(" ").toLowerCase();
 }
 
 export function buildSpeakerSearchHaystack(s, isMinorSpeakerLabel) {
   const spkLabel = String(s?.speaker_label || "");
-  const isMinor = isMinorSpeakerLabel(spkLabel, s?.kind || "");
   const parts = [spkLabel];
-  if (isMinor) {
+  if (isMinorSpeakerLabel(spkLabel, s?.kind || "")) {
     parts.push("零散");
-    if (spkLabel !== "_minor_speakers") {
-      parts.push("_minor_speakers");
-    }
+    if (spkLabel !== "_minor_speakers") parts.push("_minor_speakers");
   }
   return parts.join(" ").toLowerCase();
 }
@@ -191,37 +103,29 @@ export function parseMergeSearchTokens(rawQuery) {
   return rawParts.map((raw) => {
     let alias = "";
     const zhFull = raw.match(/^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?$/);
+    const zhYm = !zhFull && raw.match(/^(\d{4})年(\d{1,2})月$/);
+    const zhMd = !zhFull && !zhYm && raw.match(/^(\d{1,2})月(\d{1,2})[日号]?$/);
+    const ymd = !zhFull && !zhYm && !zhMd && raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+    const md = !zhFull && !zhYm && !zhMd && !ymd && raw.match(/^(\d{1,2})[-/.](\d{1,2})$/);
     if (zhFull) {
       alias = `${zhFull[1]}-${zhFull[2].padStart(2, "0")}-${zhFull[3].padStart(2, "0")}`;
-    } else {
-      const zhYm = raw.match(/^(\d{4})年(\d{1,2})月$/);
-      if (zhYm) {
-        alias = `${zhYm[1]}-${zhYm[2].padStart(2, "0")}`;
-      } else {
-        const zhMd = raw.match(/^(\d{1,2})月(\d{1,2})[日号]?$/);
-        if (zhMd) {
-          alias = `${zhMd[1].padStart(2, "0")}-${zhMd[2].padStart(2, "0")}`;
-        } else {
-          const ymd = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-          if (ymd) {
-            const mo = Number(ymd[2]);
-            const d = Number(ymd[3]);
-            if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-              const norm = `${ymd[1]}-${ymd[2].padStart(2, "0")}-${ymd[3].padStart(2, "0")}`;
-              if (norm !== raw) alias = norm;
-            }
-          } else {
-            const md = raw.match(/^(\d{1,2})[-/.](\d{1,2})$/);
-            if (md) {
-              const mo = Number(md[1]);
-              const d = Number(md[2]);
-              if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-                const norm = `${md[1].padStart(2, "0")}-${md[2].padStart(2, "0")}`;
-                if (norm !== raw) alias = norm;
-              }
-            }
-          }
-        }
+    } else if (zhYm) {
+      alias = `${zhYm[1]}-${zhYm[2].padStart(2, "0")}`;
+    } else if (zhMd) {
+      alias = `${zhMd[1].padStart(2, "0")}-${zhMd[2].padStart(2, "0")}`;
+    } else if (ymd) {
+      const mo = Number(ymd[2]);
+      const d = Number(ymd[3]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        const norm = `${ymd[1]}-${ymd[2].padStart(2, "0")}-${ymd[3].padStart(2, "0")}`;
+        if (norm !== raw) alias = norm;
+      }
+    } else if (md) {
+      const mo = Number(md[1]);
+      const d = Number(md[2]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        const norm = `${md[1].padStart(2, "0")}-${md[2].padStart(2, "0")}`;
+        if (norm !== raw) alias = norm;
       }
     }
     return { raw, alias };
@@ -234,33 +138,23 @@ export function mergeTokenMatches(haystack, tok) {
 }
 
 export function getMergeCheckMatchTargets(listEl, tokens, onlySelected) {
-  if (!listEl || !tokens.length || onlySelected) {
-    return { kind: "", checkboxes: [] };
-  }
+  if (!listEl || !tokens.length || onlySelected) return { kind: "", checkboxes: [] };
   const hitSpeakers = [];
   for (const group of listEl.querySelectorAll(".merge-folder-group:not(.is-empty):not(.is-filter-hidden)")) {
     if (!group.classList.contains("is-open")) continue;
     for (const item of group.querySelectorAll(".merge-speaker-item.is-search-hit:not(.is-filter-hidden)")) {
       const chk = item.querySelector('input[type="checkbox"][data-merge-kind="speaker"]');
-      if (chk && !chk.disabled && !chk.checked) {
-        hitSpeakers.push(chk);
-      }
+      if (chk && !chk.disabled && !chk.checked) hitSpeakers.push(chk);
     }
   }
-  if (hitSpeakers.length > 0) {
-    return { kind: "speaker", checkboxes: hitSpeakers };
-  }
+  if (hitSpeakers.length > 0) return { kind: "speaker", checkboxes: hitSpeakers };
 
   const hitSingles = [];
   for (const item of listEl.querySelectorAll(".merge-batch-item:not(.is-filter-hidden)")) {
     const chk = item.querySelector('input[type="checkbox"][data-merge-kind="batch"]');
-    if (chk && !chk.disabled && !chk.checked) {
-      hitSingles.push(chk);
-    }
+    if (chk && !chk.disabled && !chk.checked) hitSingles.push(chk);
   }
-  if (hitSingles.length > 0) {
-    return { kind: "batch", checkboxes: hitSingles };
-  }
+  if (hitSingles.length > 0) return { kind: "batch", checkboxes: hitSingles };
   return { kind: "", checkboxes: [] };
 }
 
@@ -316,46 +210,30 @@ export function collectMergeSelections(listEl) {
   };
 }
 
-export function createCorpusMergeController(deps) {
-  const {
-    container,
-    state,
-    store,
-    api,
-    toast,
-    modal,
-    escapeHtml,
-    batchModeLabels,
-    regroupPendingHint,
-    isMinorSpeakerLabel,
-    buildMsOptions,
-    isInteractionLocked,
-    acquireActionLock,
-    flushPendingSave,
-    syncSegmentOpButtons,
-    setExportProgress,
-  } = deps;
+export function createCorpusMergeController(svc) {
+  const { container, state, ctx, BATCH_MODE_LABELS, REGROUP_PENDING_HINT } = svc;
+  const { store, api, toast, modal, escapeHtml } = ctx;
 
-  function _renderMergeBatchNode(b) {
+  function renderMergeBatchNode(b) {
     const batchName = String(b.name || "");
-    const batchHay = buildBatchSearchHaystack(b, batchModeLabels);
+    const batchHay = buildBatchSearchHaystack(b, BATCH_MODE_LABELS);
     const rawSpeakers = Array.isArray(b.speakers) ? b.speakers.filter((s) => s && s.speaker_label) : [];
     const chevronSvg = `<svg class="merge-folder-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.2 2.4L7.8 6L4.2 9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const folderSvg = `<svg class="merge-folder-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 4.2C1.8 3.4 2.45 2.75 3.25 2.75H6.1L7.45 4.25H12.75C13.55 4.25 14.2 4.9 14.2 5.7V11.8C14.2 12.6 13.55 13.25 12.75 13.25H3.25C2.45 13.25 1.8 12.6 1.8 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
 
     const regroupPending = b?.regroup_pending === true;
     if (b.has_speaker_tree) {
-      const modeTag = batchModeLabels[b.mode] || "多角色";
+      const modeTag = BATCH_MODE_LABELS[b.mode] || "多角色";
       if (regroupPending || !rawSpeakers.length) {
         const badgeText = regroupPending ? "待人物重整" : "无可用人物";
-        const titleAttr = regroupPending ? ` title="${escapeHtml(regroupPendingHint)}"` : "";
+        const titleAttr = regroupPending ? ` title="${escapeHtml(REGROUP_PENDING_HINT)}"` : "";
         const disabledChildrenHtml =
           regroupPending && rawSpeakers.length
             ? `<div class="merge-folder-children" role="group" aria-label="${escapeHtml(batchName)} 说话人列表">${rawSpeakers
                 .map((s) => {
                   const spkLabel = String(s.speaker_label || "");
-                  const spkHay = buildSpeakerSearchHaystack(s, isMinorSpeakerLabel);
-                  const isMinor = isMinorSpeakerLabel(spkLabel, s.kind || "");
+                  const spkHay = buildSpeakerSearchHaystack(s, svc.isMinorSpeakerLabel);
+                  const isMinor = svc.isMinorSpeakerLabel(spkLabel, s.kind || "");
                   return `
                     <label class="merge-speaker-item check-label is-disabled" data-search-speaker="${escapeHtml(spkHay)}"${titleAttr}>
                       <span class="merge-item-main">
@@ -373,8 +251,7 @@ export function createCorpusMergeController(deps) {
           <div class="merge-folder-group is-empty${regroupPending ? " is-disabled" : ""}" data-folder-batch="${escapeHtml(batchName)}" data-search-batch="${escapeHtml(batchHay)}"${regroupPending ? ' data-regroup-pending="1"' : ""}${titleAttr}>
             <button class="merge-folder-toggle" type="button" aria-expanded="false" disabled${titleAttr}>
               <span class="merge-folder-head-main">
-                ${chevronSvg}
-                ${folderSvg}
+                ${chevronSvg}${folderSvg}
                 <span class="merge-folder-name mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
                 <span class="merge-mode-badge is-folder">${escapeHtml(modeTag)} · ${rawSpeakers.length}人</span>
               </span>
@@ -389,9 +266,9 @@ export function createCorpusMergeController(deps) {
       const childrenHtml = rawSpeakers
         .map((s) => {
           const spkLabel = String(s.speaker_label || "");
-          const spkHay = buildSpeakerSearchHaystack(s, isMinorSpeakerLabel);
+          const spkHay = buildSpeakerSearchHaystack(s, svc.isMinorSpeakerLabel);
           const meta = resolveMergeSpeakerMeta(s);
-          const isMinor = isMinorSpeakerLabel(spkLabel, s.kind || "");
+          const isMinor = svc.isMinorSpeakerLabel(spkLabel, s.kind || "");
           const titleAttr = meta.statusTitle ? ` title="${escapeHtml(meta.statusTitle)}"` : "";
           return `
             <label class="merge-speaker-item check-label ${meta.disabled ? "is-disabled" : ""}" data-search-speaker="${escapeHtml(spkHay)}"${titleAttr}>
@@ -410,8 +287,7 @@ export function createCorpusMergeController(deps) {
         <div class="merge-folder-group ${isOpen ? "is-open" : ""}" data-folder-batch="${escapeHtml(batchName)}" data-search-batch="${escapeHtml(batchHay)}" data-user-open="${isOpen ? "1" : "0"}">
           <button class="merge-folder-toggle" type="button" aria-expanded="${isOpen ? "true" : "false"}">
             <span class="merge-folder-head-main">
-              ${chevronSvg}
-              ${folderSvg}
+              ${chevronSvg}${folderSvg}
               <span class="merge-folder-name mono truncate" title="${escapeHtml(batchName)}">${escapeHtml(batchName)}</span>
               <span class="merge-mode-badge is-folder">${escapeHtml(modeTag)} · ${rawSpeakers.length}人</span>
             </span>
@@ -424,8 +300,8 @@ export function createCorpusMergeController(deps) {
       `;
     }
 
-    const modeTag = batchModeLabels[b.mode] || "单角色";
-    const meta = resolveMergeBatchMeta(b, regroupPendingHint);
+    const modeTag = BATCH_MODE_LABELS[b.mode] || "单角色";
+    const meta = resolveMergeBatchMeta(b, REGROUP_PENDING_HINT);
     const titleAttr = meta.statusTitle ? ` title="${escapeHtml(meta.statusTitle)}"` : "";
     return `
       <label class="merge-batch-item check-label ${meta.disabled ? "is-disabled" : ""}" data-search-batch="${escapeHtml(batchHay)}"${titleAttr}>
@@ -440,11 +316,11 @@ export function createCorpusMergeController(deps) {
   }
 
   async function openCorpusMergeModal() {
-    if (isInteractionLocked()) return;
-    const releaseActionLock = acquireActionLock();
+    if (svc.cmd.isInteractionLocked()) return;
+    const releaseActionLock = svc.cmd.acquireActionLock();
     let batches = state.batches;
     try {
-      if (!(await flushPendingSave())) {
+      if (!(await svc.sync.flushPendingSave())) {
         toast.error("当前批次标注尚未保存成功，已取消打开合并多批次，请先重试保存", 5200);
         return;
       }
@@ -479,9 +355,7 @@ export function createCorpusMergeController(deps) {
 
       currentRawQuery = searchInput ? String(searchInput.value || "") : "";
       currentTokens = parseMergeSearchTokens(currentRawQuery);
-      if (clearBtn) {
-        clearBtn.classList.toggle("is-hidden", currentRawQuery.length === 0);
-      }
+      if (clearBtn) clearBtn.classList.toggle("is-hidden", currentRawQuery.length === 0);
 
       let visibleBatches = 0;
 
@@ -489,8 +363,7 @@ export function createCorpusMergeController(deps) {
         const batchHay = item.dataset.searchBatch || "";
         const chk = item.querySelector('input[type="checkbox"][data-merge-kind="batch"]');
         const isChecked = Boolean(chk && chk.checked && !chk.disabled);
-        const matchesTokens =
-          currentTokens.length === 0 || currentTokens.every((t) => mergeTokenMatches(batchHay, t));
+        const matchesTokens = currentTokens.length === 0 || currentTokens.every((t) => mergeTokenMatches(batchHay, t));
         const visible = matchesTokens && (!onlySelected || isChecked);
         item.classList.toggle("is-filter-hidden", !visible);
         if (visible) visibleBatches++;
@@ -501,49 +374,47 @@ export function createCorpusMergeController(deps) {
         const toggleBtn = group.querySelector(".merge-folder-toggle");
 
         if (group.classList.contains("is-empty")) {
-          const matchesTokens =
-            currentTokens.length === 0 || currentTokens.every((t) => mergeTokenMatches(batchHay, t));
+          const matchesTokens = currentTokens.length === 0 || currentTokens.every((t) => mergeTokenMatches(batchHay, t));
           const visible = !onlySelected && matchesTokens;
           group.classList.toggle("is-filter-hidden", !visible);
           if (visible) visibleBatches++;
           continue;
         }
 
-        const speakerItems = Array.from(group.querySelectorAll(".merge-speaker-item"));
-        const speakerStates = speakerItems.map((item) => {
+        const speakerStates = Array.from(group.querySelectorAll(".merge-speaker-item")).map((item) => {
           const chk = item.querySelector('input[type="checkbox"][data-merge-kind="speaker"]');
-          const isChecked = Boolean(chk && chk.checked && !chk.disabled);
-          const spkHay = item.dataset.searchSpeaker || "";
-          return { item, isChecked, spkHay };
+          return {
+            item,
+            isChecked: Boolean(chk && chk.checked && !chk.disabled),
+            spkHay: item.dataset.searchSpeaker || "",
+          };
         });
+
+        const setGroupOpen = (open) => {
+          if (!preserveManualToggle) {
+            group.classList.toggle("is-open", open);
+            toggleBtn?.setAttribute("aria-expanded", open ? "true" : "false");
+          }
+        };
 
         if (currentTokens.length === 0) {
           let checkedSpeakers = 0;
           for (const st of speakerStates) {
             st.item.classList.remove("is-search-hit");
             if (st.isChecked) checkedSpeakers++;
-            const showSpk = !onlySelected || st.isChecked;
-            st.item.classList.toggle("is-filter-hidden", !showSpk);
+            st.item.classList.toggle("is-filter-hidden", onlySelected && !st.isChecked);
           }
-
           if (onlySelected) {
             const visible = checkedSpeakers > 0;
             group.classList.toggle("is-filter-hidden", !visible);
             if (visible) {
               visibleBatches++;
-              if (!preserveManualToggle) {
-                group.classList.add("is-open");
-                toggleBtn?.setAttribute("aria-expanded", "true");
-              }
+              setGroupOpen(true);
             }
           } else {
             group.classList.remove("is-filter-hidden");
             visibleBatches++;
-            if (!preserveManualToggle) {
-              const shouldOpen = group.dataset.userOpen === "1" || checkedSpeakers > 0;
-              group.classList.toggle("is-open", shouldOpen);
-              toggleBtn?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
-            }
+            setGroupOpen(group.dataset.userOpen === "1" || checkedSpeakers > 0);
           }
           continue;
         }
@@ -551,11 +422,10 @@ export function createCorpusMergeController(deps) {
         const batchMatchesAll = currentTokens.every((t) => mergeTokenMatches(batchHay, t));
         let directHitCount = 0;
         for (const st of speakerStates) {
-          st.matchesCombined = currentTokens.every(
+          const matchesCombined = currentTokens.every(
             (t) => mergeTokenMatches(batchHay, t) || mergeTokenMatches(st.spkHay, t)
           );
-          st.matchedDirectly =
-            st.matchesCombined && currentTokens.some((t) => mergeTokenMatches(st.spkHay, t));
+          st.matchedDirectly = matchesCombined && currentTokens.some((t) => mergeTokenMatches(st.spkHay, t));
           if (st.matchedDirectly) directHitCount++;
         }
 
@@ -571,10 +441,7 @@ export function createCorpusMergeController(deps) {
           group.classList.toggle("is-filter-hidden", !visible);
           if (visible) {
             visibleBatches++;
-            if (!preserveManualToggle) {
-              group.classList.add("is-open");
-              toggleBtn?.setAttribute("aria-expanded", "true");
-            }
+            setGroupOpen(true);
           }
         } else if (batchMatchesAll) {
           let visibleSpeakers = 0;
@@ -588,11 +455,7 @@ export function createCorpusMergeController(deps) {
           group.classList.toggle("is-filter-hidden", !visible);
           if (visible) {
             visibleBatches++;
-            if (!preserveManualToggle) {
-              const shouldOpen = onlySelected ? true : group.dataset.userOpen === "1";
-              group.classList.toggle("is-open", shouldOpen);
-              toggleBtn?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
-            }
+            setGroupOpen(onlySelected ? true : group.dataset.userOpen === "1");
           }
         } else {
           group.classList.add("is-filter-hidden");
@@ -606,13 +469,12 @@ export function createCorpusMergeController(deps) {
       if (emptyEl) {
         if (visibleBatches === 0) {
           const trimmed = currentRawQuery.trim();
-          if (currentTokens.length > 0 && onlySelected) {
-            emptyEl.textContent = `已选项目中未找到匹配「${trimmed}」的批次或说话人`;
-          } else if (currentTokens.length > 0) {
-            emptyEl.textContent = `未找到匹配「${trimmed}」的批次或说话人`;
-          } else {
-            emptyEl.textContent = "当前尚未勾选任何批次或说话人";
-          }
+          emptyEl.textContent =
+            currentTokens.length > 0 && onlySelected
+              ? `已选项目中未找到匹配「${trimmed}」的批次或说话人`
+              : currentTokens.length > 0
+              ? `未找到匹配「${trimmed}」的批次或说话人`
+              : "当前尚未勾选任何批次或说话人";
           emptyEl.classList.remove("is-hidden");
         } else {
           emptyEl.classList.add("is-hidden");
@@ -629,15 +491,9 @@ export function createCorpusMergeController(deps) {
 
       for (const group of listEl.querySelectorAll(".merge-folder-group")) {
         if (group.classList.contains("is-empty")) continue;
-        const checkedSpeakers = group.querySelectorAll(
-          'input[type="checkbox"][data-merge-kind="speaker"]:checked:not(:disabled)'
-        ).length;
-        const selectableSpeakers = group.querySelectorAll(
-          'input[type="checkbox"][data-merge-kind="speaker"]:not(:disabled)'
-        ).length;
-        const hitVisibleSpeakers = group.querySelectorAll(
-          ".merge-speaker-item.is-search-hit:not(.is-filter-hidden)"
-        ).length;
+        const checkedSpeakers = group.querySelectorAll('input[type="checkbox"][data-merge-kind="speaker"]:checked:not(:disabled)').length;
+        const selectableSpeakers = group.querySelectorAll('input[type="checkbox"][data-merge-kind="speaker"]:not(:disabled)').length;
+        const hitVisibleSpeakers = group.querySelectorAll(".merge-speaker-item.is-search-hit:not(.is-filter-hidden)").length;
         const hasSel = checkedSpeakers > 0;
         const isOpen = group.classList.contains("is-open");
         group.classList.toggle("has-selection", hasSel);
@@ -645,15 +501,15 @@ export function createCorpusMergeController(deps) {
         if (countEl) {
           countEl.classList.toggle("has-selection", hasSel);
           countEl.classList.toggle("has-search-hit", !hasSel && selectableSpeakers > 0 && hitVisibleSpeakers > 0);
-          if (hasSel) {
-            countEl.textContent = `已选 ${checkedSpeakers} 人`;
-          } else if (selectableSpeakers === 0) {
-            countEl.textContent = "无可用片段";
-          } else if (hitVisibleSpeakers > 0) {
-            countEl.textContent = `命中 ${hitVisibleSpeakers} 人`;
-          } else {
-            countEl.textContent = isOpen ? "请选择人物" : "点击展开选人物";
-          }
+          countEl.textContent = hasSel
+            ? `已选 ${checkedSpeakers} 人`
+            : selectableSpeakers === 0
+            ? "无可用片段"
+            : hitVisibleSpeakers > 0
+            ? `命中 ${hitVisibleSpeakers} 人`
+            : isOpen
+            ? "请选择人物"
+            : "点击展开选人物";
         }
       }
 
@@ -675,11 +531,9 @@ export function createCorpusMergeController(deps) {
       }
 
       const sel = collectMergeSelections(listEl);
-      const isFiltering = currentTokens.length > 0 || onlySelected;
       let filterHintHtml = "";
-      if (isFiltering) {
+      if (currentTokens.length > 0 || onlySelected) {
         const allBatchNodes = listEl.querySelectorAll(".merge-batch-item, .merge-folder-group");
-        const totalBatches = allBatchNodes.length;
         let visibleBatches = 0;
         for (const node of allBatchNodes) {
           if (!node.classList.contains("is-filter-hidden")) visibleBatches++;
@@ -693,17 +547,14 @@ export function createCorpusMergeController(deps) {
           }
           const spkItem = chk.closest(".merge-speaker-item");
           const folderGroup = chk.closest(".merge-folder-group");
-          if (
-            (spkItem && spkItem.classList.contains("is-filter-hidden")) ||
-            (folderGroup && folderGroup.classList.contains("is-filter-hidden"))
-          ) {
+          if (spkItem?.classList.contains("is-filter-hidden") || folderGroup?.classList.contains("is-filter-hidden")) {
             hiddenSelectedCount++;
           }
         }
         const hintText =
           hiddenSelectedCount > 0
-            ? `筛选显示 ${visibleBatches}/${totalBatches} 个批次 · 含 ${hiddenSelectedCount} 项已选在筛选外`
-            : `当前筛选显示 ${visibleBatches}/${totalBatches} 个批次`;
+            ? `筛选显示 ${visibleBatches}/${allBatchNodes.length} 个批次 · 含 ${hiddenSelectedCount} 项已选在筛选外`
+            : `当前筛选显示 ${visibleBatches}/${allBatchNodes.length} 个批次`;
         filterHintHtml = `<span class="merge-summary-filter mono">${escapeHtml(hintText)}</span>`;
       }
 
@@ -714,14 +565,11 @@ export function createCorpusMergeController(deps) {
       }
 
       const parts = [];
-      if (sel.singleCount > 0) {
-        parts.push(`${sel.singleCount} 个单角色批次`);
-      }
+      if (sel.singleCount > 0) parts.push(`${sel.singleCount} 个单角色批次`);
       if (sel.speakerCount > 0) {
         const modes = [...sel.speakerModes];
         const allZeroRef = modes.length > 0 && modes.every((m) => m === "zero_ref" || m === "discover");
-        const allMulti =
-          modes.length > 0 && modes.every((m) => m === "multi_target" || m === "multi" || m === "target_plus_all");
+        const allMulti = modes.length > 0 && modes.every((m) => m === "multi_target" || m === "multi" || m === "target_plus_all");
         const spkUnit = allZeroRef ? "无参考人物" : allMulti ? "多角色人物" : "分角色人物";
         parts.push(`${sel.speakerCount} 个${spkUnit}`);
       }
@@ -749,7 +597,7 @@ export function createCorpusMergeController(deps) {
             </div>
           </div>
           <div class="merge-batch-list" id="cm-batch-list">
-            ${batches.map((b) => _renderMergeBatchNode(b)).join("")}
+            ${batches.map((b) => renderMergeBatchNode(b)).join("")}
             <div class="merge-search-empty is-hidden" id="cm-search-empty" role="status" aria-live="polite"></div>
           </div>
           <div class="merge-selection-summary" id="cm-selection-summary"></div>
@@ -762,31 +610,19 @@ export function createCorpusMergeController(deps) {
           <div class="param-control">
             <div class="param-control-head"><span>默认语种</span></div>
             <select class="select select-sm mono" id="cm-lang" title="GPT-SoVITS 5 语种或 auto（其他语种请保持 auto 保留原语种）">
-              <option value="JA">JA</option>
-              <option value="ZH">ZH</option>
-              <option value="EN">EN</option>
-              <option value="KO">KO</option>
-              <option value="YUE">YUE</option>
-              <option value="auto">auto</option>
+              <option value="JA">JA</option><option value="ZH">ZH</option><option value="EN">EN</option><option value="KO">KO</option><option value="YUE">YUE</option><option value="auto">auto</option>
             </select>
           </div>
           <div class="param-control">
             <div class="param-control-head"><span>导出格式</span></div>
             <select class="select select-sm" id="cm-format">
-              <option value="standard">标准结构</option>
-              <option value="gpt_sovits">GPT-SoVITS</option>
-              <option value="cosyvoice2">CosyVoice2</option>
-              <option value="fish_speech">Fish-Speech</option>
-              <option value="f5_tts">F5-TTS</option>
-              <option value="rvc">RVC</option>
-              <option value="cleaned_srt">含清洗 SRT</option>
+              <option value="standard">标准结构</option><option value="gpt_sovits">GPT-SoVITS</option><option value="cosyvoice2">CosyVoice2</option><option value="fish_speech">Fish-Speech</option><option value="f5_tts">F5-TTS</option><option value="rvc">RVC</option><option value="cleaned_srt">含清洗 SRT</option>
             </select>
           </div>
           <div class="param-control">
             <div class="param-control-head"><span>输出形式</span></div>
             <select class="select select-sm" id="cm-mode">
-              <option value="zip">ZIP 压缩包</option>
-              <option value="folder">文件夹直出</option>
+              <option value="zip">ZIP 压缩包</option><option value="folder">文件夹直出</option>
             </select>
           </div>
           <div class="param-control">
@@ -796,31 +632,24 @@ export function createCorpusMergeController(deps) {
           <div class="param-control">
             <div class="param-control-head"><span>最低质量等级</span></div>
             <select class="select select-sm" id="cm-quality">
-              <option value="">全部质量</option>
-              <option value="Gold">仅 Gold</option>
-              <option value="Silver">Silver 及以上</option>
+              <option value="">全部质量</option><option value="Gold">仅 Gold</option><option value="Silver">Silver 及以上</option>
             </select>
           </div>
           <div class="param-control">
             <div class="param-control-head"><span>淡入淡出</span></div>
-            <select class="select select-sm mono" id="cm-fade-ms">
-              ${buildMsOptions([0, 30, 50, 80], store.settings.export_fade_ms, 30)}
-            </select>
+            <select class="select select-sm mono" id="cm-fade-ms">${buildMsOptions([0, 30, 50, 80], store.settings.export_fade_ms, 30)}</select>
           </div>
           <div class="param-control">
             <div class="param-control-head"><span>首尾留白</span></div>
-            <select class="select select-sm mono" id="cm-pad-ms">
-              ${buildMsOptions([0, 50, 100, 150], store.settings.export_pad_ms, 50)}
-            </select>
+            <select class="select select-sm mono" id="cm-pad-ms">${buildMsOptions([0, 50, 100, 150], store.settings.export_pad_ms, 50)}</select>
           </div>
         </div>
       `,
       onMount: ({ body }) => {
         const cmLangSel = body.querySelector("#cm-lang");
         const expLangVal = container.querySelector("#exp-lang")?.value;
-        if (cmLangSel && expLangVal) {
-          cmLangSel.value = expLangVal;
-        }
+        if (cmLangSel && expLangVal) cmLangSel.value = expLangVal;
+
         const listEl = body.querySelector("#cm-batch-list");
         const searchInput = body.querySelector("#cm-search-input");
         const clearBtn = body.querySelector("#cm-search-clear");
@@ -849,7 +678,6 @@ export function createCorpusMergeController(deps) {
             }
           });
         }
-
         if (clearBtn && searchInput) {
           clearBtn.addEventListener("click", () => {
             searchInput.value = "";
@@ -857,7 +685,6 @@ export function createCorpusMergeController(deps) {
             searchInput.focus();
           });
         }
-
         if (onlySelectedBtn) {
           onlySelectedBtn.addEventListener("click", () => {
             onlySelected = !onlySelected;
@@ -866,21 +693,15 @@ export function createCorpusMergeController(deps) {
             applyFilterAndSync();
           });
         }
-
         if (checkMatchesBtn && listEl) {
           checkMatchesBtn.addEventListener("click", () => {
             const targets = getMergeCheckMatchTargets(listEl, currentTokens, onlySelected);
             if (!targets.checkboxes.length) return;
-            for (const chk of targets.checkboxes) {
-              chk.checked = true;
-            }
+            for (const chk of targets.checkboxes) chk.checked = true;
             syncSelectionUI(body);
-            if (checkMatchesBtn.classList.contains("is-hidden") && searchInput) {
-              searchInput.focus();
-            }
+            if (checkMatchesBtn.classList.contains("is-hidden") && searchInput) searchInput.focus();
           });
         }
-
         if (listEl) {
           listEl.addEventListener("click", (ev) => {
             const toggleBtn = ev.target.closest(".merge-folder-toggle");
@@ -895,9 +716,7 @@ export function createCorpusMergeController(deps) {
           });
           listEl.addEventListener("change", (ev) => {
             if (ev.target && ev.target.matches('input[type="checkbox"]')) {
-              if (onlySelected) {
-                applyMergeFilter(body, { preserveManualToggle: true });
-              }
+              if (onlySelected) applyMergeFilter(body, { preserveManualToggle: true });
               syncSelectionUI(body);
             }
           });
@@ -910,12 +729,11 @@ export function createCorpusMergeController(deps) {
           label: "选择导出路径并合并",
           className: "btn-primary",
           onClick: async ({ body, close }) => {
-            if (mergeSubmitting || state.exportBusy || isInteractionLocked()) {
+            if (mergeSubmitting || state.exportBusy || svc.cmd.isInteractionLocked()) {
               toast.warn("当前已有导出、合并或编辑任务正在进行中");
               return;
             }
-            const listEl = body.querySelector("#cm-batch-list");
-            const sel = collectMergeSelections(listEl);
+            const sel = collectMergeSelections(body.querySelector("#cm-batch-list"));
             if (!sel.entries.length) {
               toast.warn("请至少勾选一个单角色批次，或展开无参考/多角色批次选择具体说话人");
               return;
@@ -942,7 +760,7 @@ export function createCorpusMergeController(deps) {
             mergeSubmitting = true;
             let dest = null;
             try {
-              if (!(await flushPendingSave())) {
+              if (!(await svc.sync.flushPendingSave())) {
                 toast.error("当前批次标注尚未保存成功，已取消合并导出，请先重试保存", 5200);
                 return;
               }
@@ -961,11 +779,11 @@ export function createCorpusMergeController(deps) {
                 return;
               }
               if (!dest) return;
-              if (!(await flushPendingSave())) {
+              if (!(await svc.sync.flushPendingSave())) {
                 toast.error("当前批次标注尚未保存成功，已取消合并导出，请先重试保存", 5200);
                 return;
               }
-              if (state.exportBusy || isInteractionLocked()) {
+              if (state.exportBusy || svc.cmd.isInteractionLocked()) {
                 toast.warn("当前已有导出、合并或编辑任务正在进行中");
                 return;
               }
@@ -975,12 +793,12 @@ export function createCorpusMergeController(deps) {
             close();
 
             state.exportBusy = true;
-            syncSegmentOpButtons();
+            svc.syncSegmentOpButtons();
             const progressMsg =
               mergeSnap.speakerCount === 0
                 ? `正在合并 ${mergeSnap.singleCount} 个批次…`
                 : `正在合并 ${mergeSnap.totalSources} 项来源…`;
-            setExportProgress(true, 0.05, progressMsg);
+            svc.exportPanel.setExportProgress(true, 0.05, progressMsg);
             try {
               await api.post("/api/corpus/merge", {
                 batches: mergeSnap.entries,
@@ -999,8 +817,8 @@ export function createCorpusMergeController(deps) {
               });
             } catch (err) {
               state.exportBusy = false;
-              setExportProgress(false, 0, "");
-              syncSegmentOpButtons();
+              svc.exportPanel.setExportProgress(false, 0, "");
+              svc.syncSegmentOpButtons();
               toast.error(`启动合并失败：${err.message}`);
             }
           },

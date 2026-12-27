@@ -1,16 +1,5 @@
 /**
  * Voice Extractor Studio — Review View Static Layout Template
- * Pure HTML template builder extracted from launcher/web/review.js (L275-L587).
- *
- * Options for buildReviewLayoutHtml({ incompleteHint, regroupHint, decisions } = {}):
- * - incompleteHint {string} [optional] Tooltip text for #rev-incomplete-pill
- *   (defaults to INCOMPLETE_BATCH_EDIT_HINT from review.js L70).
- * - regroupHint {string} [optional] Accepted for signature compatibility; the
- *   initial static template does not interpolate REGROUP_PENDING_HINT directly
- *   (it is applied dynamically to controls after mount).
- * - decisions {Array<{ key: string, label: string, text: string }>} [optional]
- *   Decision hotkey cards rendered into #rev-decision-grid (defaults to the 6
- *   DECISIONS entries from review.js L19-L26).
  */
 
 const DEFAULT_INCOMPLETE_BATCH_EDIT_HINT = "该批次尚未完成提取或归档，仅支持只读审听与标注";

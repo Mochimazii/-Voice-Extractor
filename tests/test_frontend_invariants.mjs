@@ -343,7 +343,7 @@ Object.assign(WaveformDeck.prototype, {
 const reviewUrl = moduleUrl("review.js", [
   ['"./waveform.js"', JSON.stringify(waveUrl)],
   ["    saveReview: () => {",
-    "    state, deck, loadBatchDetail, _applyBatchDetail, _renderVirtualRows, selectSegment, stepSegment, applyDecision, undoLast,\n" +
+    "    state, deck, stt, sync, loadBatchDetail, _applyBatchDetail, _renderVirtualRows, selectSegment, stepSegment, applyDecision, undoLast,\n" +
     "    splitCurrentSegment, _selectedSegmentsCrossSpeakers, triggerBatchStt, setCurrentSeed, flushSeedSaves, exportSelectedSeeds,\n" +
     "    openLlmCorrectionModal, openCorpusMergeModal,\n    saveReview: () => {"],
 ]);
@@ -653,7 +653,7 @@ await check("P1-11/12 保存失败留在原批次，重试切批期间冻结编�
   assert.deepEqual([speaker.value, lang.value], ["Alice 导出名", "JA"]);
   assert.deepEqual(h.requests("GET /api/batches/B"), []);
   assert.equal(h.state.reviews[1].revised_text, "必须保留的人工稿");
-  assert.ok(h.state.pendingManualTextOrds.has(1));
+  assert.ok(h.sync.hasManualText(1));
   assertLocked(h, false);
 
   const detail = deferred();
@@ -740,7 +740,7 @@ await check("P1-R4 首次写入失败，排队保存仍将手工稿标为人工�
   assert.deepEqual(posts[1].manual_text_ordinals, [1]);
   assert.equal(posts[1].reviews[1].revised_text, "手工台词");
   assert.equal(h.state.reviews[1].revised_text, "手工台词");
-  assert.equal(h.state.pendingManualTextOrds.size, 0);
+  assert.equal(h.sync.manualTextCount, 0);
 });
 
 await check("标注版本冲突后拉新并重试，同时保留人工稿和另一句的服务端纠偏", async () => {
@@ -786,7 +786,7 @@ await check("标注版本冲突后拉新并重试，同时保留人工稿和另�
   assert.deepEqual(posts[1].reviews[2], latest.reviews[2]);
   assert.deepEqual(h.state.detail.reviews, posts[1].reviews);
   assert.equal(h.state.reviewRevision, 9);
-  assert.equal(h.state.dirtyReviewOrds.size, 0);
+  assert.equal(h.sync.dirtyOrdCount, 0);
   assert.equal(h.state.currentSegIndex, 1);
   assert.equal(h.$("deck-filename").textContent, current.filename);
   assert.equal(h.deck.audio.src, app.mediaUrl(current.path));
@@ -807,19 +807,19 @@ await check("P1-2 保存失败后切到第二句，迟到的 STT 和缓存回放
   assert.ok(h.messages.some((m) => m.level === "error" && m.message.includes("写入失败")));
   await h.edit("第二句草稿");
   assert.equal(state.transcriptDraftOrd, 2);
-  assert.ok(state.manualTextVersions.has(1));
+  assert.ok(h.sync.hasManualText(1));
   h.ctx.bus.emit("segment_stt", stt);
   assert.equal(state.reviews[1].revised_text, "第一句人工稿");
   const key = sttKey(stt.batch, stt.audio_file, stt.ordinal);
-  const cached = state.recentSttByFile.get(key);
+  const cached = h.stt.getCachedEvent(key);
   assert.equal(cached.blockedManual, true);
 
   // 未带拦截标记的旧缓存也要按句检查未确认的人工稿，不能只保护当前编辑框。
-  state.recentSttByFile.set(key, { ...cached, blockedManual: false });
+  h.stt.setCachedEvent(key, { ...cached, blockedManual: false });
   h._applyBatchDetail({ ...state.detail, reviews: state.reviews }, { keepSpeaker: true, keepOrdinal: 2 });
-  assert.equal(state.recentSttByFile.has(key), false);
+  assert.equal(h.stt.hasCachedEvent(key), false);
   assert.equal(state.reviews[1].revised_text, "第一句人工稿");
-  assert.ok(state.manualTextVersions.has(1));
+  assert.ok(h.sync.hasManualText(1));
 });
 
 await check("S4-P1-03/S4-2 跨人物或混选未归属散句禁用合并，直接触发也不提交", async () => {
@@ -1166,7 +1166,7 @@ await check("一键信任主输出保存失败时保留草稿并提示重试", a
   await h.$("rev-trust-main-btn").fire("click");
   assert.equal(h.requests(reviewPost)[0].reviews[1].label, "correct");
   assert.equal(h.state.reviews[1].label, "correct");
-  assert.ok(h.state.dirtyReviewOrds.has(1));
+  assert.ok(h.sync.isOrdDirty(1));
   assert.ok(h.messages.some((m) => m.level === "warn" && m.message.includes("重试保存")));
   assert.ok(!h.messages.some((m) => m.level === "success"));
 });
@@ -2058,12 +2058,12 @@ await check("S5-P1-08 边界不变时自动识别保护已保存的人工稿，�
   const event = boundarySttForFirstSegment(h);
   await h.edit("已确认的人工稿");
   await h.$("exp-save-review-btn").fire("click");
-  assert.equal(h.state.manualTextVersions.size, 0);
+  assert.equal(h.sync.manualTextCount, 0);
   // 另两句缺稿时，Shift 点击补跑按钮会显式指定当前句。
   for (const seg of h.state.detail.segments.slice(1)) seg.text = "";
   h.deck.callbacks.onBoundaryChange(.1, 0);
   await h.$("exp-save-review-btn").fire("click");
-  assert.equal(h.state.pendingAutoSttJobs.size, 0);
+  assert.equal(h.stt.pendingJobCount, 0);
   assert.deepEqual(h.requests(endpoint), []);
   h.ctx.bus.emit("segment_stt", { ...event, auto: true });
   assert.equal(h.state.reviews[1].revised_text, "已确认的人工稿");
@@ -2092,7 +2092,7 @@ function scheduleBoundaryStt(h, left) {
   const { timers } = captureTimers(() => h.deck.callbacks.onBoundaryChange(left, 0));
   const seg = h.state.detail.segments[h.state.currentSegIndex];
   const key = sttKey(h.state.currentBatch, seg.relative, seg.ordinal);
-  const scheduled = timers.get(h.state.autoSttTimers.get(key));
+  const scheduled = timers.get(h.stt.getTimerId(key));
   assert.equal(scheduled?.delay, 450);
   return scheduled.fn;
 }
@@ -2126,7 +2126,7 @@ await check("改变句子边界后旧人工稿失效并重识，Ctrl+Z 同时恢
   assert.deepEqual(restored.reviews[1], original);
   assert.deepEqual(restored.manual_text_ordinals, [1]);
   assert.equal(h.preview(), "原边界人工稿");
-  assert.equal(h.state.pendingAutoSttJobs.size, 0);
+  assert.equal(h.stt.pendingJobCount, 0);
 });
 
 await check("S5-v9-5 调完边界后按 Backspace 取消确认，原防抖定时器仍会触发自动识别", async () => {
@@ -2137,10 +2137,10 @@ await check("S5-v9-5 调完边界后按 Backspace 取消确认，原防抖定时
   h.state.reviews[1] = { ordinal: 1, filename: "1.wav", label: "correct" };
   const run = scheduleBoundaryStt(h, .25);
   const key = sttKey("A", "1.wav", 1);
-  const timerId = h.state.autoSttTimers.get(key);
+  const timerId = h.stt.getTimerId(key);
   h.keydown({ key: "Backspace", preventDefault() {} });
   assert.equal(h.state.reviews[1].label, undefined);
-  assert.equal(h.state.autoSttTimers.get(key), timerId);
+  assert.equal(h.stt.getTimerId(key), timerId);
   await run();
   assert.deepEqual(h.requests(reviewPost)[0].reviews[1].boundary_adjust, { left_delta: .25, right_delta: 0 });
   assert.deepEqual(h.requests(endpoint), [{ scope: "current", ordinal: 1, auto: true }]);
@@ -2160,7 +2160,7 @@ await check("共用 WAV 时 Shift 和边界自动识别都只更新第二句及�
   await h.$("rev-run-stt-btn").fire("click", { shiftKey: true });
   await tick();
   assert.deepEqual(h.requests(endpoint), [{ scope: "current", ordinal: 2 }]);
-  assert.equal(h.state.autoSttPending.get(key).manual, true);
+  assert.equal(h.stt.getEntry(key).manual, true);
   assert.equal(second.stt_pending, true);
   assert.ok(!first.stt_pending);
   h.ctx.bus.emit("segment_stt", { ...event, auto: false });
@@ -2170,7 +2170,7 @@ await check("共用 WAV 时 Shift 和边界自动识别都只更新第二句及�
   const run = scheduleBoundaryStt(h, .2);
   await run();
   assert.deepEqual(h.requests(endpoint).slice(1), [{ scope: "current", ordinal: 2, auto: true }]);
-  assert.equal(h.state.autoSttPending.get(key).manual, false);
+  assert.equal(h.stt.getEntry(key).manual, false);
   assert.equal(h.$("rev-lang-pill").textContent, "ZH");
   const sig = JSON.stringify([false, .2, 0, []]);
   h.ctx.bus.emit("segment_stt", {
@@ -2183,7 +2183,7 @@ await check("共用 WAV 时 Shift 和边界自动识别都只更新第二句及�
   assert.equal(h.$("rev-lang-pill").textContent, "JA");
   assert.equal(h.$("rev-lang-pill").classList.contains("is-hidden"), false);
   assert.equal(h.state.reviews[1].revised_text, undefined);
-  assert.equal(h.state.autoSttPending.size, 0);
+  assert.equal(h.stt.activePendingCount, 0);
 });
 
 await check("切批前提交防抖中的自动 STT，切回后按手动事件覆盖原已保存稿", async () => {
@@ -2211,7 +2211,7 @@ await check("切批前提交防抖中的自动 STT，切回后按手动事件覆
   await delayed();
   assert.equal(h.requests(endpoint).length, 2);
   assert.equal(await h.loadBatchDetail("A", { keepOrdinal: 1 }), true);
-  assert.equal(h.state.autoSttPending.size, 0);
+  assert.equal(h.stt.activePendingCount, 0);
   assert.equal(h.state.reviews[1].revised_text, "已保存手工稿");
   h.ctx.bus.emit("segment_stt", { ...event, auto: false, text: "切回后的手动重识稿" });
   assert.equal(h.state.reviews[1].revised_text, "切回后的手动重识稿");
@@ -2270,7 +2270,7 @@ await check("S5-2 边界自动识别后按 0 保存重置，Ctrl+Z 恢复带签�
   assert.equal(restored.reviews[1].revised_text, "裁剪后自动稿");
   assert.equal(restored.reviews[1].boundary_stt_auto, true);
   assert.equal(restored.reviews[1].stt_edit_sig, sig);
-  assert.equal(h.state.pendingAutoSttJobs.size, 0);
+  assert.equal(h.stt.pendingJobCount, 0);
 });
 
 await check("S5-v8-2 按 0 重置边界或删空混入区间后，仅无原字幕的句子补跑原音 STT", async () => {
@@ -2289,7 +2289,7 @@ await check("S5-v8-2 按 0 重置边界或删空混入区间后，仅无原字�
       await tick();
       const context = (resetBounds ? "重置边界" : "清空混入") + (text ? "，有原字幕" : "，无原字幕");
       assert.equal(h.state.reviews[1], undefined, context);
-      assert.equal(h.state.autoSttTimers.size, text ? 0 : 1, context);
+      assert.equal(h.stt.timerCount, text ? 0 : 1, context);
       // 离页立即执行已排队的任务，核对发出的请求确实针对原音。
       h.onDeactivate();
       await tick();
@@ -2313,11 +2313,11 @@ await check("行内编辑切到保留段台词，新增混入区间后清除未�
   await h.typeText(input, draft);
   await h.viewport.fire("keydown", { target: input, key: "Enter" });
   assert.equal(h.preview(), draft);
-  assert.ok(h.state.manualTextVersions.has(1));
+  assert.ok(h.sync.hasManualText(1));
   const intervals = [[.6, 1], [1.8, 2.2]];
   h.deck.callbacks.onIntervalsChange(intervals);
   assert.equal(h.state.reviews[1].partial_text, "");
-  assert.equal(h.state.manualTextVersions.has(1), false);
+  assert.equal(h.sync.hasManualText(1), false);
   h.onDeactivate();
   await tick();
   const saved = h.requests(reviewPost).at(-1);
@@ -2364,10 +2364,10 @@ await check("S5-v8-1 按 3 原样应用部分混入，保留毫秒级区间和�
   assert.deepEqual(original.partial_intervals, [[1.234, 1.876]]);
   assert.equal(original.partial_text, text);
   assert.equal(h.state.reviewDirtySeq, dirtySeq);
-  assert.equal(h.state.dirtyReviewOrds.size, 0);
-  assert.equal(h.state.manualTextVersions.size, 0);
+  assert.equal(h.sync.dirtyOrdCount, 0);
+  assert.equal(h.sync.manualTextCount, 0);
   assert.equal(h.state.saveTimer, null);
-  assert.equal(h.state.pendingAutoSttJobs.size, 0);
+  assert.equal(h.stt.pendingJobCount, 0);
   assert.deepEqual(h.requests(reviewPost), []);
   assert.deepEqual(h.requests("POST /api/batches/A/stt"), []);
 });
@@ -2395,7 +2395,7 @@ await check("S5-v9-3 按 3 打开部分混入弹窗后收到识别结果，原�
     ...prev, partial_text: text, partial_texts: parts, partial_stt_auto: true, stt_edit_sig: sig,
   });
   assert.equal(h.state.reviewDirtySeq, dirtySeq);
-  assert.equal(h.state.manualTextVersions.size, 0);
+  assert.equal(h.sync.manualTextCount, 0);
   assert.deepEqual(h.requests(reviewPost), []);
 });
 
@@ -2413,7 +2413,7 @@ await check("部分混入弹窗原区间保留逐段稿，调整区间时只保�
   assert.equal(field.value, original.partial_text);
   field.value = "新前段\n新后段";
   await adjust();
-  assert.equal(h.state.pendingAutoSttJobs.size, 0);
+  assert.equal(h.stt.pendingJobCount, 0);
   await h.$("exp-save-review-btn").fire("click");
   const saved = h.requests(reviewPost).at(-1);
   assert.deepEqual(saved.manual_text_ordinals, [1]);
@@ -2463,7 +2463,7 @@ await check("部分混入重置边界时保留红区，清空过期自动稿和�
     ordinal: 1, filename: "1.wav", label: "partial", partial_intervals: [[2, 3]],
     partial_text: "",
   });
-  assert.equal(h.state.pendingAutoSttJobs.size, 1);
+  assert.equal(h.stt.pendingJobCount, 1);
   assert.deepEqual(h.requests(reviewPost)[0].reviews[1], h.state.reviews[1]);
   const input = await h.beginEdit();
   assert.equal(input.value, "");
@@ -2483,7 +2483,7 @@ await check("自动 STT 等待边界保存期间输入人工稿，保存完成�
   await pending;
   assert.deepEqual(h.requests("POST /api/batches/A/stt"), []);
   assert.equal(h.state.reviews[1].revised_text, "改边界后的手工稿");
-  assert.ok(h.state.manualTextVersions.has(1));
+  assert.ok(h.sync.hasManualText(1));
 });
 
 await check("改边界清旧自动台词，离页立即保存和补跑，先到的取消终态不被迟到响应覆盖", async () => {
@@ -2517,8 +2517,8 @@ await check("改边界清旧自动台词，离页立即保存和补跑，先到�
   await tick();
   assert.equal(seg.stt_pending, false);
   assert.equal(h.state.reviewRevision, 2);
-  assert.equal(h.state.autoSttPending.size, 0);
-  assert.equal(h.state.sttStartPending.size, 0);
+  assert.equal(h.stt.activePendingCount, 0);
+  assert.equal(h.stt.startingCount, 0);
 });
 
 await check("P2-35/36 补跑 STT 精确区分未归属与同名人物，空角色清除原有选择", async () => {

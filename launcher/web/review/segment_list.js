@@ -1,133 +1,29 @@
 /**
- * Voice Extractor Studio — Review Virtualized Segment List & Inline Transcript Edit Controller
- * Extracted from launcher/web/review.js (L93, L5005-L5567; inline-edit viewport events L9378-L9419).
- *
- * 每个审核视图创建一个控制器，内部自管 `inlineEditClosing` 重入保护状态。
- * `deps` 沿用 `initReviewView` 的同名绑定，方便接线零转换：
- *
- * 视图、状态与工具
- *   container: HTMLElement
- *     审听视图根容器，查询 #rev-progress-pill、[data-fc="<key>"]、
- *     #rev-vlist-viewport、#rev-vlist-spacer、#rev-vlist-spacer input.seg-inline-edit
- *   state: Object（共享的可写审核状态，始终传入原对象）
- *     - reads:  detail (segments), search, reviews, filter, sort, seedMode,
- *               filteredIndices, currentSegIndex, selectedSegIndices,
- *               hoveredNeighborSegIdx, inlineEditOrd, inlineEditInitialVal,
- *               inlineEditDraftVal, inlineEditIsPartial, transcriptDraftSeq,
- *               manualEditSeqBySeg
- *     - writes: filteredIndices, filterCounts, inlineEditOrd, inlineEditRawVal,
- *               inlineEditInitialVal, inlineEditDraftVal, inlineEditIsPartial,
- *               inlineEditHadOverride, transcriptDraftSeq, transcriptDraftOrd,
- *               manualEditSeqBySeg (.set), reviews (创建/更新条目)
- *   store: { settings: { blind_mode: boolean } }
- *   deck: { path: string, setNeighbors(neighbors: Array<Object>): void }
- *   toast: { warn(message: string): void }
- *   escapeHtml(value: unknown) -> string
- *
- * 常量（带默认值者可省略，推荐由 review.js 透传保持单一事实来源）
- *   ROW_HEIGHT?: number = 56
- *   OVERSCAN?: number = 6
- *   PARTIAL_TRANSCRIPT_PLACEHOLDER?: string = "多段以 ;; 分隔，留空自动截取"
- *   DEFAULT_TRANSCRIPT_PLACEHOLDER?: string = "输入或校对台词"
- *   DECISION_MAP: Record<string, { key: string, label: string, text: string, short: string }>
- *   REJECT_LABELS: Set<string>
- *   ALL_SPEAKERS_DEFECT_LABELS: Set<string>
- *   REGROUP_PENDING_HINT: string
- *
- * 片段、说话人与时长辅助
- *   _seg(idx?: number) -> Object | null
- *   _rev(seg: Object | null) -> Object | null
- *   _isEffectiveSeed(seg: Object | null) -> boolean
- *   _isSpeakerAttributionView() -> boolean
- *   _confirmedSpeakerInAllView(seg: Object | null, rev?: Object | null) -> string
- *   _attributedActiveSpeakerInAllView(seg: Object | null, rev?: Object | null) -> string
- *   _isMinorSpeakerLabel(label: unknown, kind?: string) -> boolean
- *   _segMatchesActiveSpeaker(seg: Object) -> boolean
- *   _displayText(seg: Object) -> string
- *   _getSegmentCoreDuration(seg: Object | null) -> number
- *   _getEffectiveSegmentDuration(seg: Object | null) -> number
- *
- * 交互锁、联动与持久化
- *   _isInteractionLocked() -> boolean
- *   _isRegroupPending() -> boolean
- *   selectSegment(segIdx: number, autoPlay?: boolean) -> void
- *   _segSttKey(seg: Object | null, batchId?: string) -> string
- *   _pushUndo(ordinals: Array<string | number>, opts?: Object) -> void
- *   _cancelAutoEditStt(segOrKey: Object | string) -> void
- *   _clearPendingEditSttState(seg: Object | null) -> void
- *   _markReviewDirty(ords?: number | string | Array<number | string> | Set<number | string> | null) -> number
- *   _markManualTextDirty(ord: number | string, dirtySeq?: number) -> void
- *   _updateSeedStats() -> void
- *   _syncSttButton() -> void
- *   _syncTrustMainButton() -> void
- *   _syncDecisionGridState(seg?: Object | null, opts?: Object) -> void
- *   _computeDeckNeighbors(seg: Object | null) -> Array<Object>
- *   scheduleSaveReviews(delayMs?: number) -> void
+ * Voice Extractor Studio — Virtualized Segment List & Inline Transcript Edit Controller
  */
 
-const DEFAULT_ROW_HEIGHT = 56;
-const DEFAULT_OVERSCAN = 6;
-const DEFAULT_PARTIAL_TRANSCRIPT_PLACEHOLDER = "多段以 ;; 分隔，留空自动截取";
-const DEFAULT_TRANSCRIPT_PLACEHOLDER_TEXT = "输入或校对台词";
+import { applyManualTextToReview } from "./sync_store.js";
 
-export function createSegmentListController(deps) {
-  const {
-    container,
-    state,
-    store,
-    deck,
-    toast,
-    escapeHtml,
-    ROW_HEIGHT = DEFAULT_ROW_HEIGHT,
-    OVERSCAN = DEFAULT_OVERSCAN,
-    PARTIAL_TRANSCRIPT_PLACEHOLDER = DEFAULT_PARTIAL_TRANSCRIPT_PLACEHOLDER,
-    DEFAULT_TRANSCRIPT_PLACEHOLDER = DEFAULT_TRANSCRIPT_PLACEHOLDER_TEXT,
-    DECISION_MAP,
-    REJECT_LABELS,
-    ALL_SPEAKERS_DEFECT_LABELS,
-    REGROUP_PENDING_HINT,
-    _seg,
-    _rev,
-    _isEffectiveSeed,
-    _isSpeakerAttributionView,
-    _confirmedSpeakerInAllView,
-    _attributedActiveSpeakerInAllView,
-    _isMinorSpeakerLabel,
-    _segMatchesActiveSpeaker,
-    _displayText,
-    _getSegmentCoreDuration,
-    _getEffectiveSegmentDuration,
-    _isInteractionLocked,
-    _isRegroupPending,
-    selectSegment,
-    _segSttKey,
-    _pushUndo,
-    _cancelAutoEditStt,
-    _clearPendingEditSttState,
-    _markReviewDirty,
-    _markManualTextDirty,
-    _updateSeedStats,
-    _syncSttButton,
-    _syncTrustMainButton,
-    _syncDecisionGridState,
-    _computeDeckNeighbors,
-    scheduleSaveReviews,
-  } = deps;
+const OVERSCAN = 6;
+const PARTIAL_TRANSCRIPT_PLACEHOLDER = "多段以 ;; 分隔，留空自动截取";
+const DEFAULT_TRANSCRIPT_PLACEHOLDER = "输入或校对台词";
+
+function hasNumericScore(seg) {
+  return seg && seg.score !== null && seg.score !== undefined && seg.score !== "" && Number.isFinite(Number(seg.score));
+}
+
+export function createSegmentListController(svc) {
+  const { container, state, deck, ctx, ROW_HEIGHT, DECISION_MAP, REJECT_LABELS, ALL_SPEAKERS_DEFECT_LABELS } = svc;
+  const { store, toast, escapeHtml } = ctx;
 
   let inlineEditClosing = false;
 
-  function isInlineEditClosing() {
-    return inlineEditClosing;
-  }
-
   function matchesFilter(seg, filterKey) {
-    if (filterKey === "seeds") {
-      return _isEffectiveSeed(seg);
-    }
-    const rev = _rev(seg);
+    if (filterKey === "seeds") return svc.seed.isEffectiveSeed(seg);
+    const rev = svc.rev(seg);
     const lbl = rev?.label || "";
-    if (_isSpeakerAttributionView()) {
-      const confirmed = Boolean(_confirmedSpeakerInAllView(seg, rev));
+    if (svc.isSpeakerAttributionView()) {
+      const confirmed = Boolean(svc.confirmedSpeakerInAllView(seg, rev));
       switch (filterKey) {
         case "unreviewed":
           return !confirmed && lbl !== "partial" && !ALL_SPEAKERS_DEFECT_LABELS.has(lbl);
@@ -159,10 +55,6 @@ export function createSegmentListController(deps) {
     }
   }
 
-  function hasNumericScore(seg) {
-    return seg && seg.score !== null && seg.score !== undefined && seg.score !== "" && Number.isFinite(Number(seg.score));
-  }
-
   function rebuildFiltered(keepScroll = true) {
     const segs = state.detail?.segments || [];
     const q = state.search.trim().toLowerCase();
@@ -173,10 +65,10 @@ export function createSegmentListController(deps) {
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
       if (state.reviews[String(seg.ordinal)]?.label) reviewedTotal++;
-      if (!_segMatchesActiveSpeaker(seg)) continue;
+      if (!svc.segMatchesActiveSpeaker(seg)) continue;
 
       counts.all++;
-      if (_isEffectiveSeed(seg)) counts.seeds++;
+      if (svc.seed.isEffectiveSeed(seg)) counts.seeds++;
       if (matchesFilter(seg, "unreviewed")) counts.unreviewed++;
       if (matchesFilter(seg, "correct")) counts.correct++;
       if (matchesFilter(seg, "rejected")) counts.rejected++;
@@ -185,7 +77,7 @@ export function createSegmentListController(deps) {
 
       if (!matchesFilter(seg, state.filter)) continue;
       if (q) {
-        const hay = `${seg.ordinal} #${seg.ordinal} ${seg.speaker_label || ""} ${seg.filename || ""} ${_displayText(seg)}`.toLowerCase();
+        const hay = `${seg.ordinal} #${seg.ordinal} ${seg.speaker_label || ""} ${seg.filename || ""} ${svc.displayText(seg)}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       indices.push(i);
@@ -203,10 +95,7 @@ export function createSegmentListController(deps) {
           const bHas = hasNumericScore(bSeg);
           if (aHas !== bHas) return aHas ? -1 : 1;
           if (aHas && bHas) {
-            diff =
-              state.sort === "score_asc"
-                ? Number(aSeg.score) - Number(bSeg.score)
-                : Number(bSeg.score) - Number(aSeg.score);
+            diff = state.sort === "score_asc" ? Number(aSeg.score) - Number(bSeg.score) : Number(bSeg.score) - Number(aSeg.score);
           }
         } else if (state.sort === "dur_asc") {
           diff = (Number(aSeg.duration) || 0) - (Number(bSeg.duration) || 0);
@@ -218,21 +107,20 @@ export function createSegmentListController(deps) {
     state.filteredIndices = indices;
     state.filterCounts = counts;
 
-    // Update progress pill & filter chip counts
     container.querySelector("#rev-progress-pill").textContent = `已复核 ${reviewedTotal} / ${segs.length}`;
     for (const [key, val] of Object.entries(counts)) {
       const el = container.querySelector(`[data-fc="${key}"]`);
       if (el) el.textContent = String(val);
     }
-    if (state.seedMode) _updateSeedStats();
+    if (state.seedMode) svc.seed.updateSeedStats();
 
     const viewport = container.querySelector("#rev-vlist-viewport");
     const spacer = container.querySelector("#rev-vlist-spacer");
     spacer.style.height = `${Math.max(indices.length * ROW_HEIGHT, 1)}px`;
     if (!keepScroll) viewport.scrollTop = 0;
     renderVirtualRows();
-    _syncSttButton();
-    _syncTrustMainButton();
+    svc.stt.syncButton();
+    svc.seed.syncTrustMainButton();
   }
 
   function getActiveInlineEditEl() {
@@ -248,7 +136,7 @@ export function createSegmentListController(deps) {
     state.inlineEditHadOverride = false;
   }
 
-  function computeInlineEditSnapshot(seg, rev = _rev(seg)) {
+  function computeInlineEditSnapshot(seg, rev = svc.rev(seg)) {
     const isPartial = rev?.label === "partial";
     const hasOverride = isPartial
       ? rev?.partial_text !== undefined && rev?.partial_text !== null
@@ -271,15 +159,14 @@ export function createSegmentListController(deps) {
     return { isPartial, hasOverride, rawVal, initialVal };
   }
 
-  function syncCleanInlineEditFromSeg(seg, rev = _rev(seg)) {
+  function syncCleanInlineEditFromSeg(seg, rev = svc.rev(seg)) {
     if (!seg || state.inlineEditOrd === null || Number(seg.ordinal) !== Number(state.inlineEditOrd)) {
       return false;
     }
     const inlineEl = getActiveInlineEditEl();
     const liveDraftVal = inlineEl ? inlineEl.value : state.inlineEditDraftVal;
-    if (liveDraftVal !== state.inlineEditInitialVal) {
-      return false;
-    }
+    if (liveDraftVal !== state.inlineEditInitialVal) return false;
+
     const snap = computeInlineEditSnapshot(seg, rev);
     state.inlineEditRawVal = snap.rawVal;
     state.inlineEditInitialVal = snap.initialVal;
@@ -299,37 +186,34 @@ export function createSegmentListController(deps) {
           }
         }
       }
-      const nextPlaceholder = snap.isPartial
-        ? PARTIAL_TRANSCRIPT_PLACEHOLDER
-        : DEFAULT_TRANSCRIPT_PLACEHOLDER;
-      if (inlineEl.placeholder !== nextPlaceholder) {
-        inlineEl.placeholder = nextPlaceholder;
-      }
+      const nextPlaceholder = snap.isPartial ? PARTIAL_TRANSCRIPT_PLACEHOLDER : DEFAULT_TRANSCRIPT_PLACEHOLDER;
+      if (inlineEl.placeholder !== nextPlaceholder) inlineEl.placeholder = nextPlaceholder;
     }
     return true;
   }
 
   function buildVirtualRowParts(seg, segIdx, { blind, allSpkView }) {
-    const rev = _rev(seg);
+    const rev = svc.rev(seg);
     const dec = rev?.label ? DECISION_MAP[rev.label] : null;
     const isActive = segIdx === state.currentSegIndex;
     const isMultiSel = state.selectedSegIndices.has(segIdx);
     const isNeighborHover = segIdx === state.hoveredNeighborSegIdx;
     const isInlineEditing = state.inlineEditOrd !== null && Number(seg.ordinal) === state.inlineEditOrd;
-    const rawText = _displayText(seg);
+    const rawText = svc.displayText(seg);
     const text = rawText || "(无文本)";
     const qc = seg.row?.diagnostics?.acoustic_qc || {};
     const grade = qc.quality_grade || "";
     const gradeCls = grade === "Gold" ? "grade-gold" : grade === "Silver" ? "grade-silver" : grade === "Review" ? "grade-review" : "";
     const scoreHtml = !blind && seg.score != null ? `<span class="seg-score mono">${Number(seg.score).toFixed(2)}</span>` : "";
     const gradeHtml = !blind && grade ? `<span class="seg-grade ${gradeCls}">${escapeHtml(grade)}</span>` : "";
+
     let spkHtml = "";
     if (seg.speaker_label && !(allSpkView && rev?.label === "wrong")) {
       if (allSpkView) {
-        const activeSpk = _attributedActiveSpeakerInAllView(seg, rev);
+        const activeSpk = svc.attributedActiveSpeakerInAllView(seg, rev);
         if (activeSpk) {
           spkHtml = `<span class="seg-spk-tag is-confirmed truncate" title="已归属：${escapeHtml(activeSpk)}">✓ ${escapeHtml(seg.speaker_label)}</span>`;
-        } else if (_isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
+        } else if (svc.isMinorSpeakerLabel(seg.speaker_label, seg.speaker_kind)) {
           spkHtml = `<span class="seg-spk-tag is-minor truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
         } else {
           spkHtml = `<span class="seg-spk-tag truncate" title="${escapeHtml(seg.speaker_label)}">${escapeHtml(seg.speaker_label)}</span>`;
@@ -338,13 +222,12 @@ export function createSegmentListController(deps) {
         spkHtml = `<span class="seg-spk-tag truncate">${escapeHtml(seg.speaker_label)}</span>`;
       }
     }
+
     const multiCheckHtml = isMultiSel ? `<span class="seg-multi-check" aria-hidden="true"></span>` : "";
     let textPreviewHtml = "";
     if (isInlineEditing) {
-      const placeholder = state.inlineEditIsPartial
-        ? PARTIAL_TRANSCRIPT_PLACEHOLDER
-        : DEFAULT_TRANSCRIPT_PLACEHOLDER;
-      textPreviewHtml = `<input class="seg-inline-edit" type="text" data-inline-edit-ord="${seg.ordinal}" value="${escapeHtml(state.inlineEditDraftVal)}" placeholder="${escapeHtml(placeholder)}" aria-label="编辑台词 #${String(seg.ordinal).padStart(3, "0")}" />`;
+      const placeholder = state.inlineEditIsPartial ? PARTIAL_TRANSCRIPT_PLACEHOLDER : DEFAULT_TRANSCRIPT_PLACEHOLDER;
+      textPreviewHtml = `<input class="seg-inline-edit" type="text" data-inline-edit-ord="${seg.ordinal}" value="${escapeHtml(state.inlineEditDraftVal)}" placeholder="${escapeHtml(placeholder)}" aria-label="编辑台词 #${svc.padOrd(seg.ordinal)}" />`;
     } else if (seg.stt_pending) {
       textPreviewHtml = `<span class="seg-stt-pending"><span class="stt-pulse-dot" aria-hidden="true"></span>STT 识别中…</span>`;
     } else {
@@ -354,6 +237,7 @@ export function createSegmentListController(deps) {
         : `双击输入${isPartialSeg ? "保留段" : ""}台词`;
       textPreviewHtml = `<span class="seg-text-preview truncate" title="${escapeHtml(previewTitle)}">${escapeHtml(text)}</span>`;
     }
+
     const rowClasses = [
       "vlist-row",
       isActive ? "is-active" : "",
@@ -366,7 +250,7 @@ export function createSegmentListController(deps) {
 
     let badgeHtml = "";
     if (state.seedMode) {
-      badgeHtml = _isEffectiveSeed(seg) ? `<span class="dec-badge dec-seed">种子</span>` : "";
+      badgeHtml = svc.seed.isEffectiveSeed(seg) ? `<span class="dec-badge dec-seed">种子</span>` : "";
     } else if (allSpkView) {
       if (rev?.label === "partial") {
         badgeHtml = `<span class="dec-badge dec-partial">${DECISION_MAP.partial.short}</span>`;
@@ -377,13 +261,13 @@ export function createSegmentListController(deps) {
       badgeHtml = `<span class="dec-badge dec-${dec.label}">${dec.short}</span>`;
     }
 
-    const coreDur = _getSegmentCoreDuration(seg);
-    const effDur = _getEffectiveSegmentDuration(seg);
+    const coreDur = svc.deckView.getSegmentCoreDuration(seg);
+    const effDur = svc.deckView.getEffectiveSegmentDuration(seg);
     const hasBounds = Math.abs(effDur - coreDur) > 0.005;
     const durHtml = `<span class="seg-dur mono${hasBounds ? " is-adjusted" : ""}"${hasBounds ? ` title="已调边界: ${effDur.toFixed(2)}s（原始 ${coreDur.toFixed(2)}s）"` : ""}>${effDur.toFixed(2)}s</span>`;
 
     const topInnerHtml = `
-      <span class="seg-ord mono">#${String(seg.ordinal).padStart(3, "0")}</span>
+      <span class="seg-ord mono">#${svc.padOrd(seg.ordinal)}</span>
       ${spkHtml}
       ${gradeHtml}
       ${scoreHtml}
@@ -408,11 +292,11 @@ export function createSegmentListController(deps) {
   }
 
   function renderSingleVirtualRow(rowEl, segIdx) {
-    const seg = _seg(segIdx);
+    const seg = svc.seg(segIdx);
     if (!rowEl || !seg) return false;
     const parts = buildVirtualRowParts(seg, segIdx, {
       blind: Boolean(store.settings.blind_mode),
-      allSpkView: _isSpeakerAttributionView(),
+      allSpkView: svc.isSpeakerAttributionView(),
     });
     rowEl.className = parts.rowClasses;
     rowEl.dataset.segIdx = String(segIdx);
@@ -434,19 +318,17 @@ export function createSegmentListController(deps) {
       existingInput?.closest(".vlist-row") ||
       (segIdx >= 0 ? spacer.querySelector(`.vlist-row[data-seg-idx="${segIdx}"]`) : null);
     if (!row) return;
-    if (segIdx >= 0 && renderSingleVirtualRow(row, segIdx)) {
-      return;
-    }
+    if (segIdx >= 0 && renderSingleVirtualRow(row, segIdx)) return;
     renderVirtualRows();
   }
 
   function startInlineEdit(segIdx) {
-    if (_isInteractionLocked()) return;
-    if (_isRegroupPending()) {
-      toast.warn(REGROUP_PENDING_HINT);
+    if (svc.cmd.isInteractionLocked()) return;
+    if (svc.isRegroupPending()) {
+      toast.warn(svc.REGROUP_PENDING_HINT);
       return;
     }
-    const seg = _seg(segIdx);
+    const seg = svc.seg(segIdx);
     if (!seg) return;
     const targetOrd = Number(seg.ordinal);
     if (!Number.isFinite(targetOrd)) return;
@@ -463,13 +345,12 @@ export function createSegmentListController(deps) {
     }
 
     if (state.currentSegIndex !== segIdx) {
-      selectSegment(segIdx, false);
+      svc.deckView.selectSegment(segIdx, false);
     }
 
-    const liveSeg = _seg(segIdx);
+    const liveSeg = svc.seg(segIdx);
     if (!liveSeg) return;
-    const rev = _rev(liveSeg);
-    const { isPartial, hasOverride, rawVal, initialVal } = computeInlineEditSnapshot(liveSeg, rev);
+    const { isPartial, hasOverride, rawVal, initialVal } = computeInlineEditSnapshot(liveSeg, svc.rev(liveSeg));
 
     state.inlineEditOrd = Number(liveSeg.ordinal);
     state.inlineEditRawVal = rawVal;
@@ -480,9 +361,8 @@ export function createSegmentListController(deps) {
 
     const spacer = container.querySelector("#rev-vlist-spacer");
     const row = spacer?.querySelector(`.vlist-row[data-seg-idx="${segIdx}"]`) || null;
-    if (row) {
-      renderSingleVirtualRow(row, segIdx);
-    } else {
+    if (row) renderSingleVirtualRow(row, segIdx);
+    else {
       scrollSegIntoView(segIdx);
       renderVirtualRows();
     }
@@ -510,21 +390,19 @@ export function createSegmentListController(deps) {
 
       clearInlineEditState();
 
-      const changed = Boolean(seg) && !_isRegroupPending() && committedVal !== initialVal;
-
+      const changed = Boolean(seg) && !svc.isRegroupPending() && committedVal !== initialVal;
       if (!changed) {
         if (rerender) restoreInlineEditRowDom(segIdx);
         return false;
       }
 
       const ordStr = String(seg.ordinal);
-      const segKey = _segSttKey(seg);
-      _pushUndo([ordStr]);
-      _cancelAutoEditStt(segKey || seg);
-      _clearPendingEditSttState(seg);
-      state.transcriptDraftSeq += 1;
-      state.transcriptDraftOrd = seg.ordinal;
-      if (segKey) state.manualEditSeqBySeg.set(segKey, state.transcriptDraftSeq);
+      const segKey = svc.stt.segKey(seg);
+      svc.undo.pushUndo([ordStr]);
+      svc.stt.cancelAuto(segKey || seg);
+      svc.stt.clearPendingEdit(seg);
+      const draftSeq = svc.sync.recordTranscriptDraft(seg.ordinal);
+      if (segKey) svc.stt.recordManualEdit(segKey, draftSeq);
 
       let rev = state.reviews[ordStr];
       if (!rev) {
@@ -533,35 +411,23 @@ export function createSegmentListController(deps) {
       } else if (!rev.filename && seg.filename) {
         rev.filename = seg.filename;
       }
-      if (rev.label === "partial") {
-        rev.partial_text = committedVal;
-        delete rev.partial_texts;
-        delete rev.partial_stt_auto;
-      } else {
-        rev.revised_text = committedVal;
-        delete rev.boundary_stt_auto;
-      }
+      applyManualTextToReview(rev, rev.label === "partial", committedVal);
 
-      const textDirtySeq = _markReviewDirty(ordNum);
-      _markManualTextDirty(ordNum, textDirtySeq);
+      const textDirtySeq = svc.sync.markDirty(ordNum);
+      svc.sync.markManualTextDirty(ordNum, textDirtySeq);
 
-      if (rerender) {
-        restoreInlineEditRowDom(segIdx);
-      }
-      _syncSttButton();
-      if (!state.seedMode) {
-        _syncDecisionGridState(_seg());
-      }
-      const curSegNow = _seg();
+      if (rerender) restoreInlineEditRowDom(segIdx);
+      svc.stt.syncButton();
+      if (!state.seedMode) svc.deckView.syncDecisionGridState(svc.seg());
+
+      const curSegNow = svc.seg();
       if (curSegNow && Number(curSegNow.ordinal) !== ordNum) {
         const curPath = curSegNow.path || curSegNow.file || curSegNow.audio_file || "";
         if (curPath && deck.path === curPath) {
-          deck.setNeighbors(_computeDeckNeighbors(curSegNow));
+          deck.setNeighbors(svc.computeDeckNeighbors(curSegNow));
         }
       }
-      if (scheduleSave) {
-        scheduleSaveReviews(150);
-      }
+      if (scheduleSave) svc.sync.scheduleSave(150);
       return true;
     } finally {
       inlineEditClosing = false;
@@ -576,9 +442,7 @@ export function createSegmentListController(deps) {
       const segs = state.detail?.segments || [];
       const segIdx = segs.findIndex((s) => Number(s.ordinal) === ordNum);
       clearInlineEditState();
-      if (rerender) {
-        restoreInlineEditRowDom(segIdx);
-      }
+      if (rerender) restoreInlineEditRowDom(segIdx);
     } finally {
       inlineEditClosing = false;
     }
@@ -589,9 +453,7 @@ export function createSegmentListController(deps) {
     const spacer = container.querySelector("#rev-vlist-spacer");
     const indices = state.filteredIndices;
     if (!indices.length) {
-      if (state.inlineEditOrd !== null) {
-        commitInlineEdit({ rerender: false });
-      }
+      if (state.inlineEditOrd !== null) commitInlineEdit({ rerender: false });
       spacer.innerHTML = `<div class="muted" style="padding:28px 14px;text-align:center;font-size:12px;">当前筛选条件下没有片段</div>`;
       return;
     }
@@ -602,7 +464,7 @@ export function createSegmentListController(deps) {
     const endPos = Math.min(indices.length - 1, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
     const ctxFlags = {
       blind: Boolean(store.settings.blind_mode),
-      allSpkView: _isSpeakerAttributionView(),
+      allSpkView: svc.isSpeakerAttributionView(),
     };
     const segs = state.detail.segments;
 
@@ -628,9 +490,7 @@ export function createSegmentListController(deps) {
         const bottomEl = existingRow.querySelector(".vlist-row-bottom");
         if (bottomEl) {
           bottomEl.querySelectorAll(".dec-badge").forEach((el) => el.remove());
-          if (parts.badgeHtml) {
-            bottomEl.insertAdjacentHTML("beforeend", parts.badgeHtml);
-          }
+          if (parts.badgeHtml) bottomEl.insertAdjacentHTML("beforeend", parts.badgeHtml);
         }
         for (const child of [...spacer.children]) {
           if (child !== existingRow) child.remove();
@@ -657,9 +517,7 @@ export function createSegmentListController(deps) {
         }
         return;
       }
-      if (activePos < 0) {
-        commitInlineEdit({ rerender: false });
-      }
+      if (activePos < 0) commitInlineEdit({ rerender: false });
     }
 
     let html = "";
@@ -691,10 +549,9 @@ export function createSegmentListController(deps) {
         ev.stopPropagation();
         return;
       }
-      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-      if (_isInteractionLocked()) return;
-      if (_isRegroupPending()) {
-        toast.warn(REGROUP_PENDING_HINT);
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey || svc.cmd.isInteractionLocked()) return;
+      if (svc.isRegroupPending()) {
+        toast.warn(svc.REGROUP_PENDING_HINT);
         return;
       }
       const row = ev.target.closest(".vlist-row[data-seg-idx]");
@@ -743,18 +600,12 @@ export function createSegmentListController(deps) {
   }
 
   return {
-    isInlineEditClosing,
+    isInlineEditClosing: () => inlineEditClosing,
     matchesFilter,
-    hasNumericScore,
     rebuildFiltered,
     getActiveInlineEditEl,
     clearInlineEditState,
-    computeInlineEditSnapshot,
     syncCleanInlineEditFromSeg,
-    buildVirtualRowParts,
-    buildVirtualRowHtml,
-    renderSingleVirtualRow,
-    restoreInlineEditRowDom,
     startInlineEdit,
     commitInlineEdit,
     cancelInlineEdit,

@@ -1,131 +1,43 @@
 /**
- * 每个审核视图创建一个控制器。deps 沿用 initReviewView 的同名绑定。
- *
- * 视图与服务
- *   container: HTMLElement，包含 #rev-llm-correct-btn
- *   state: 共享的可写审核状态，始终传入原对象
- *     currentBatch, detail (path, segments, reviews), detailReqSeq, currentSegIndex,
- *     reviews, reviewRevision, undoStack, batchSwitching, segmentOpBusy, saveTimer,
- *     inlineEditOrd, inlineEditInitialVal, inlineEditDraftVal, manualTextVersions,
- *     manualEditSeqBySeg, transcriptDirtyOrd, transcriptDraftOrd, transcriptDraftSeq,
- *     transcriptSavedSeq, autoSttPending, autoSttRequestDraftSeq, sttStartPending
- *   api.get(path) -> Promise<object>
- *   api.post(path, payload) -> Promise<object | string | string[]>
- *   store.settings: { llm_base_url, llm_model, llm_api_key_set }
- *   toast.success / info / warn / error(message, durationMs?)
- *   modal.open(options) -> { close() } | null，支持 modal.isLocked?.() 和 modal.close?.()
- *     onMount({ body, close })、footerButtons[].onClick({ body, footer, close, button })
- *     和 onClose() 由弹窗提供，内部控件从 body 和 footer 查询
- *   escapeHtml(value) -> string
- *   switchView?("settings", { focusSection: "llm" })
- *   REGROUP_PENDING_HINT: string
- *   MAX_UNDO: number
- *
- * 交互、批次与弹窗
- *   _isInteractionLocked() -> boolean
- *   _isRegroupPending() -> boolean
- *   _acquireActionLock() -> release()
- *   _trackReviewModal(closeFn) -> untrack()
- *   _isReviewModalStale(modalBatch, modalDetailGen, closeFn?) -> boolean
- *
- * 台词、行内编辑与 STT
- *   _seg(idx?) -> segment | null
- *   _rev(seg) -> review | null
- *   _activeSpeakerName(speaker?) -> string
- *   _isSegTranscriptEmpty(seg) -> boolean
- *   _getActiveInlineEditEl() -> HTMLInputElement | null
- *   _syncCleanInlineEditFromSeg(seg, rev?) -> boolean
- *   _segSttKey(seg, batchId?) -> string
- *   _sttOrdKey(ord, batchId?) -> string
- *   _cancelAutoEditStt(segOrKey)
- *   _clearPendingEditSttState(seg)
- *   _deleteRecentSttForSeg(seg, fallbackOrd?, eventKey?)
- *
- * 标注保存、合并、撤销与渲染
- *   flushPendingSave({ commitInline }?) -> Promise<boolean>
- *   scheduleSaveReviews(delayMs?)
- *   saveReviewsNow(silent?, { commitInline }?) -> Promise<boolean>
- *   _mergeServerDetailWithLocalDirty(detail, { keepSpeaker, keepOrdinal, preserveUndo, preserveSelection }?)
- *     -> { mergedReviews, hasLocalDirty, droppedCount }
- *   _normalizeReviewRevision(raw) -> number | null
- *   _markReviewDirty(ords?) -> number
- *   _segAudioIdentity(seg) -> { audio_rel, file_name }
- *   _syncUndoButton()
- *   _rebuildFiltered(keepScroll?)
- *   _renderVirtualRows()
- *   _renderDeck()
+ * Voice Extractor Studio — LLM Subtitle Text Correction Modal & Reconnect Controller
  */
-export function createLlmCorrectionController(deps) {
-  const {
-    container,
-    state,
-    api,
-    store,
-    toast,
-    modal,
-    escapeHtml,
-    switchView,
-    REGROUP_PENDING_HINT,
-    MAX_UNDO,
-    _isInteractionLocked,
-    _isRegroupPending,
-    _acquireActionLock,
-    _trackReviewModal,
-    _isReviewModalStale,
-    _seg,
-    _rev,
-    _activeSpeakerName,
-    _isSegTranscriptEmpty,
-    _getActiveInlineEditEl,
-    _syncCleanInlineEditFromSeg,
-    _segSttKey,
-    _sttOrdKey,
-    _cancelAutoEditStt,
-    _clearPendingEditSttState,
-    _deleteRecentSttForSeg,
-    flushPendingSave,
-    scheduleSaveReviews,
-    saveReviewsNow,
-    _mergeServerDetailWithLocalDirty,
-    _normalizeReviewRevision,
-    _markReviewDirty,
-    _segAudioIdentity,
-    _syncUndoButton,
-    _rebuildFiltered,
-    _renderVirtualRows,
-    _renderDeck,
-  } = deps;
+
+import { segAudioIdentity } from "./undo_controller.js";
+import { applyManualTextToReview } from "./sync_store.js";
+
+function hasSubtitleContext(seg) {
+  const sc = seg?.row?.diagnostics?.subtitle_context;
+  if (!sc) return false;
+  if (typeof sc === "string") return sc.trim().length > 0;
+  if (Array.isArray(sc)) return sc.length > 0;
+  if (typeof sc === "object") return Object.keys(sc).length > 0;
+  return Boolean(sc);
+}
+
+export function createLlmCorrectionController(svc) {
+  const { container, state, ctx } = svc;
+  const { api, store, toast, modal, escapeHtml, switchView } = ctx;
 
   let llmCorrectBusy = false;
   let llmCorrectSeq = 0;
   let activeLlmCorrectJob = null;
 
-  function _syncLlmCorrectButton() {
+  function syncLlmCorrectButton() {
     const btn = container.querySelector("#rev-llm-correct-btn");
     if (!btn) return;
-    const regroupPending = _isRegroupPending();
+    const regroupPending = svc.isRegroupPending();
     const hasBatch = Boolean(state.currentBatch && state.detail && (state.detail.segments || []).length > 0);
-    btn.disabled = !hasBatch || _isInteractionLocked() || llmCorrectBusy || regroupPending;
+    btn.disabled = !hasBatch || svc.cmd.isInteractionLocked() || llmCorrectBusy || regroupPending;
     btn.textContent = llmCorrectBusy ? "LLM 纠偏中…" : "LLM 字幕纠偏";
-    btn.title = regroupPending ? REGROUP_PENDING_HINT : "使用 LLM 结合对齐字幕批量纠偏台词文本";
-  }
-
-  function _hasSubtitleContext(seg) {
-    const sc = seg?.row?.diagnostics?.subtitle_context;
-    if (!sc) return false;
-    if (typeof sc === "string") return sc.trim().length > 0;
-    if (Array.isArray(sc)) return sc.length > 0;
-    if (typeof sc === "object") return Object.keys(sc).length > 0;
-    return Boolean(sc);
+    btn.title = regroupPending ? svc.REGROUP_PENDING_HINT : "使用 LLM 结合对齐字幕批量纠偏台词文本";
   }
 
   function clearActiveJob() {
     activeLlmCorrectJob = null;
     llmCorrectBusy = false;
-    _syncLlmCorrectButton();
+    syncLlmCorrectButton();
   }
 
-  // 同步返回 true 表示任务已结束。调用方继续刷新批次，让 SSE 的 STT 分支复用刷新结果。
   function handleLlmCorrectionReconnect(activity) {
     if (!llmCorrectBusy) return false;
     const job = activeLlmCorrectJob;
@@ -141,7 +53,7 @@ export function createLlmCorrectionController(deps) {
     return true;
   }
 
-  function _handleLlmCorrectionProgress(ev) {
+  function handleLlmCorrectionProgress(ev) {
     if (!ev || typeof ev !== "object") return;
     const job = activeLlmCorrectJob;
     if (!job) return;
@@ -156,11 +68,9 @@ export function createLlmCorrectionController(deps) {
     const rawEvJobId = ev.job_id ?? ev.result?.job_id;
     const evJobId = rawEvJobId !== undefined && rawEvJobId !== null ? String(rawEvJobId).trim() : "";
 
-    // Reject events from any other batch before buffering or touching UI, busy state, or reviews
     if (evBatch && evBatch !== jobBatch) return;
     if (evBatchPath && jobBatchPath && evBatchPath !== jobBatchPath) return;
 
-    // Buffer early events arriving before POST /llm-correct returns so fast completions are never dropped
     if (!job.submitted) {
       if (!Array.isArray(job.earlyEvents)) job.earlyEvents = [];
       job.earlyEvents.push(ev);
@@ -177,9 +87,7 @@ export function createLlmCorrectionController(deps) {
         (!evBatch || evBatch === curBatch) &&
         (!evBatchPath || !curBatchPath || evBatchPath === curBatchPath)
     );
-    if (!matchesCurrentBatch && ev.status !== "complete" && ev.status !== "error") {
-      return;
-    }
+    if (!matchesCurrentBatch && ev.status !== "complete" && ev.status !== "error") return;
 
     const modalRefsActive = job.modalRefs && !job.modalRefs.closed ? job.modalRefs : null;
     const refs = matchesCurrentBatch ? modalRefsActive : null;
@@ -220,14 +128,12 @@ export function createLlmCorrectionController(deps) {
         const resaveOrds = new Set();
         let needsResave = false;
 
-        const activeInlineEl = _getActiveInlineEditEl();
         const activeInlineOrd =
           state.inlineEditOrd !== null && Number.isFinite(Number(state.inlineEditOrd))
             ? Number(state.inlineEditOrd)
             : null;
-        const activeInlineVal = activeInlineEl ? activeInlineEl.value : state.inlineEditDraftVal;
         const hasDirtyInlineEdit = Boolean(
-          activeInlineOrd !== null && activeInlineVal !== state.inlineEditInitialVal
+          activeInlineOrd !== null && svc.sync.isInlineEditDirtyForOrd(activeInlineOrd)
         );
 
         const allKeys = new Set([
@@ -280,24 +186,13 @@ export function createLlmCorrectionController(deps) {
             : localRev && localRev.revised_text !== undefined && localRev.revised_text !== null
             ? String(localRev.revised_text)
             : String(seg?.text ?? seg?.raw_text ?? "");
-          const segKey = seg ? _segSttKey(seg) : "";
-          const segManualSeq = (segKey && state.manualEditSeqBySeg.get(segKey)) || 0;
+          const segManualSeq = seg ? svc.stt.getManualEditSeq(seg) : 0;
           const ordNum = Number(k);
-          const isInlineEditingOrd = Boolean(
-            hasDirtyInlineEdit && Number.isFinite(ordNum) && ordNum === activeInlineOrd
-          );
-          const isActivelyEditingOrd =
-            isInlineEditingOrd ||
-            (Number.isFinite(ordNum) && state.manualTextVersions.has(ordNum)) ||
-            (state.transcriptDirtyOrd !== null && Number(state.transcriptDirtyOrd) === ordNum) ||
-            (state.transcriptDraftSeq > state.transcriptSavedSeq &&
-              state.transcriptDraftOrd !== null &&
-              Number(state.transcriptDraftOrd) === ordNum);
           const localTextDeviated =
             localIsPartial !== baseInfo.isPartial ||
             localText !== baseInfo.text ||
             segManualSeq > (job.startDraftSeq ?? 0) ||
-            isActivelyEditingOrd;
+            svc.sync.hasUnsavedTranscriptForOrd(ordNum);
 
           if (srvField) {
             if (localTextDeviated) {
@@ -317,14 +212,7 @@ export function createLlmCorrectionController(deps) {
               if (!nextEntry.filename && (seg?.filename || srvRev?.filename)) {
                 nextEntry.filename = seg?.filename || srvRev?.filename;
               }
-              if (srvField === "partial_text") {
-                nextEntry.partial_text = srvTextVal;
-                delete nextEntry.partial_texts;
-                delete nextEntry.partial_stt_auto;
-              } else {
-                nextEntry.revised_text = srvTextVal;
-                delete nextEntry.boundary_stt_auto;
-              }
+              applyManualTextToReview(nextEntry, srvField === "partial_text", srvTextVal);
               mergedReviews[k] = nextEntry;
               appliedOrds.add(k);
               appliedCount += 1;
@@ -338,16 +226,14 @@ export function createLlmCorrectionController(deps) {
         }
 
         if (Object.prototype.hasOwnProperty.call(res, "review_revision")) {
-          state.reviewRevision = _normalizeReviewRevision(res.review_revision);
+          svc.sync.setRevision(res.review_revision);
         }
 
         if (appliedCount > 0) {
           const undoAudioIdentities = {};
           for (const ordKey of Object.keys(undoSnapshot)) {
             const seg = segByOrd.get(ordKey);
-            if (seg) {
-              undoAudioIdentities[ordKey] = _segAudioIdentity(seg);
-            }
+            if (seg) undoAudioIdentities[ordKey] = segAudioIdentity(seg);
           }
           state.undoStack.push({
             kind: "review",
@@ -356,8 +242,8 @@ export function createLlmCorrectionController(deps) {
             audioIdentities: undoAudioIdentities,
             segIndex: state.currentSegIndex >= 0 ? state.currentSegIndex : job.segIndex,
           });
-          if (state.undoStack.length > MAX_UNDO) state.undoStack.shift();
-          _syncUndoButton();
+          if (state.undoStack.length > svc.MAX_UNDO) state.undoStack.shift();
+          svc.undo.syncUndoButton();
         }
 
         state.reviews = mergedReviews;
@@ -365,43 +251,21 @@ export function createLlmCorrectionController(deps) {
           state.detail.reviews = JSON.parse(JSON.stringify(needsResave ? serverReviews : mergedReviews));
         }
         for (const ordKey of appliedOrds) {
-          const seg = segByOrd.get(ordKey);
-          const sKey = seg ? _segSttKey(seg) : "";
-          if (seg) {
-            _cancelAutoEditStt(seg);
-            _clearPendingEditSttState(seg);
-            seg.stt_pending = false;
-          } else if (sKey) {
-            _cancelAutoEditStt(sKey);
-            state.autoSttPending.delete(sKey);
-            state.autoSttRequestDraftSeq.delete(sKey);
-          }
-          if (sKey) {
-            state.sttStartPending.delete(sKey);
-          }
-          const ordTrackKey = _sttOrdKey(ordKey);
-          if (ordTrackKey) state.sttStartPending.delete(ordTrackKey);
-          _deleteRecentSttForSeg(seg, ordKey);
+          svc.stt.cancelForSegment(segByOrd.get(ordKey), ordKey);
         }
         if (needsResave) {
-          _markReviewDirty(resaveOrds);
-          scheduleSaveReviews(150);
+          svc.sync.markDirty(resaveOrds);
+          svc.sync.scheduleSave(150);
         }
-        if (
-          !hasDirtyInlineEdit &&
-          activeInlineOrd !== null &&
-          appliedOrds.has(String(activeInlineOrd))
-        ) {
-          _syncCleanInlineEditFromSeg(segByOrd.get(String(activeInlineOrd)));
+        if (!hasDirtyInlineEdit && activeInlineOrd !== null && appliedOrds.has(String(activeInlineOrd))) {
+          svc.list.syncCleanInlineEditFromSeg(segByOrd.get(String(activeInlineOrd)));
         }
-        _rebuildFiltered(true);
-        _renderVirtualRows();
-        _renderDeck();
+        svc.list.rebuildFiltered(true);
+        svc.list.renderVirtualRows();
+        svc.deckView.renderDeck();
       }
 
-      if (modalRefsActive) {
-        modalRefsActive.closeModal();
-      }
+      if (modalRefsActive) modalRefsActive.closeModal();
 
       const displayUpdated = mergedHere ? appliedCount : updatedCount;
       const failNote = failedBatches > 0 ? `（${failedBatches} 批失败）` : "";
@@ -432,9 +296,9 @@ export function createLlmCorrectionController(deps) {
   }
 
   function openLlmCorrectionModal() {
-    if (!state.currentBatch || !state.detail || _isInteractionLocked()) return;
-    if (_isRegroupPending()) {
-      toast.warn(REGROUP_PENDING_HINT);
+    if (!state.currentBatch || !state.detail || svc.cmd.isInteractionLocked()) return;
+    if (svc.isRegroupPending()) {
+      toast.warn(svc.REGROUP_PENDING_HINT);
       return;
     }
     if (llmCorrectBusy) {
@@ -444,16 +308,15 @@ export function createLlmCorrectionController(deps) {
 
     const segs = state.detail.segments || [];
     const totalSegs = segs.length;
-    const withTextAll = segs.filter((s) => !_isSegTranscriptEmpty(s)).length;
-    const subCtxCount = segs.filter(_hasSubtitleContext).length;
-    const activeSpk = _activeSpeakerName();
+    const isNotEmpty = (s) => !svc.stt.isSegTranscriptEmpty(s);
+    const withTextAll = segs.filter(isNotEmpty).length;
+    const subCtxCount = segs.filter(hasSubtitleContext).length;
+    const activeSpk = svc.activeSpeakerName();
     const hasActiveSpk = Boolean(activeSpk);
-    const withTextSpk = hasActiveSpk
-      ? segs.filter((s) => s.speaker_label === activeSpk && !_isSegTranscriptEmpty(s)).length
-      : 0;
-    const withTextUnreviewed = segs.filter((s) => !_rev(s)?.label && !_isSegTranscriptEmpty(s)).length;
-    const curSeg = _seg();
-    const curSegHasText = Boolean(curSeg && !_isSegTranscriptEmpty(curSeg));
+    const withTextSpk = hasActiveSpk ? segs.filter((s) => s.speaker_label === activeSpk && isNotEmpty(s)).length : 0;
+    const withTextUnreviewed = segs.filter((s) => !svc.rev(s)?.label && isNotEmpty(s)).length;
+    const curSeg = svc.seg();
+    const curSegHasText = Boolean(curSeg && isNotEmpty(curSeg));
 
     const s = store.settings || {};
     const llmConfigured = Boolean(
@@ -466,7 +329,7 @@ export function createLlmCorrectionController(deps) {
     let subtitlePath = "";
     let modalRefs = null;
     let modalHandle = null;
-    const untrackModal = _trackReviewModal(() => {
+    const untrackModal = svc.cmd.trackModal(() => {
       if (llmCorrectBusy) return;
       if (modalHandle?.close) modalHandle.close();
       else if (!modal.isLocked?.()) modal.close?.();
@@ -534,7 +397,7 @@ export function createLlmCorrectionController(deps) {
               <label class="llm-scope-option ${curSeg ? "" : "is-disabled"}" data-scope-opt="current">
                 <span class="llm-scope-main">
                   <input type="radio" name="llm-scope" value="current" ${curSeg ? "" : "disabled"} />
-                  <span>仅当前句${curSeg ? ` (#${String(curSeg.ordinal).padStart(3, "0")})` : ""}</span>
+                  <span>仅当前句${curSeg ? ` (#${svc.padOrd(curSeg.ordinal)})` : ""}</span>
                 </span>
                 <span class="mono muted">${curSeg ? (curSegHasText ? "1 句" : "无台词") : "未选中"}</span>
               </label>
@@ -567,10 +430,10 @@ export function createLlmCorrectionController(deps) {
           className: "btn-primary",
           disabled: !llmConfigured,
           onClick: async ({ body, footer, close, button }) => {
-            if (!llmConfigured || llmCorrectBusy || _isInteractionLocked() || !state.currentBatch) return;
-            if (_isReviewModalStale(modalBatch, modalDetailGen, close)) return;
-            if (_isRegroupPending()) {
-              toast.warn(REGROUP_PENDING_HINT);
+            if (!llmConfigured || llmCorrectBusy || svc.cmd.isInteractionLocked() || !state.currentBatch) return;
+            if (svc.cmd.isModalStale(modalBatch, modalDetailGen, close)) return;
+            if (svc.isRegroupPending()) {
+              toast.warn(svc.REGROUP_PENDING_HINT);
               return;
             }
             const progWrap = body.querySelector("#llm-prog-wrap");
@@ -587,12 +450,8 @@ export function createLlmCorrectionController(deps) {
               if (subBrowseBtn) subBrowseBtn.disabled = disabled;
               if (subClearBtn) subClearBtn.disabled = disabled || !subtitlePath;
               body.querySelectorAll('input[name="llm-scope"]').forEach((r) => {
-                if (disabled) {
-                  r.disabled = true;
-                } else {
-                  const val = r.value;
-                  r.disabled = (val === "speaker" && !hasActiveSpk) || (val === "current" && !curSeg);
-                }
+                if (disabled) r.disabled = true;
+                else r.disabled = (r.value === "speaker" && !hasActiveSpk) || (r.value === "current" && !curSeg);
               });
             };
 
@@ -601,7 +460,6 @@ export function createLlmCorrectionController(deps) {
               button.textContent = "开始纠偏";
             };
 
-            // Acquire lock, allocate request token & snapshot immutable parameters BEFORE the first await
             const reqToken = ++llmCorrectSeq;
             const llmSnap = Object.freeze({
               batchId: state.currentBatch,
@@ -612,18 +470,13 @@ export function createLlmCorrectionController(deps) {
               segIndex: state.currentSegIndex,
             });
             const payload = { scope: llmSnap.scope };
-            if (llmSnap.speaker) {
-              payload.speaker = llmSnap.speaker;
-            } else if (llmSnap.ordinal != null && Number.isFinite(llmSnap.ordinal)) {
-              payload.ordinal = llmSnap.ordinal;
-            }
-            if (llmSnap.subtitlePath) {
-              payload.subtitle_path = llmSnap.subtitlePath;
-            }
+            if (llmSnap.speaker) payload.speaker = llmSnap.speaker;
+            else if (llmSnap.ordinal != null && Number.isFinite(llmSnap.ordinal)) payload.ordinal = llmSnap.ordinal;
+            if (llmSnap.subtitlePath) payload.subtitle_path = llmSnap.subtitlePath;
 
             llmCorrectBusy = true;
-            const releaseActionLock = _acquireActionLock();
-            _syncLlmCorrectButton();
+            const releaseActionLock = svc.cmd.acquireActionLock();
+            syncLlmCorrectButton();
             setModalDisabled(true);
             button.textContent = "纠偏中…";
             progWrap?.classList.remove("is-hidden", "is-error", "is-complete");
@@ -653,7 +506,7 @@ export function createLlmCorrectionController(deps) {
               reconnectedBeforeSubmit: false,
               baselineReviews: {},
               baselineTextByOrd: {},
-              startDraftSeq: state.transcriptDraftSeq,
+              startDraftSeq: svc.sync.draftSeq,
               segIndex: llmSnap.segIndex,
               modalRefs,
             };
@@ -668,8 +521,7 @@ export function createLlmCorrectionController(deps) {
             };
 
             try {
-              // Flush any pending unsaved transcript / label edits before server reads reviews
-              const saved = await flushPendingSave();
+              const saved = await svc.sync.flushPendingSave();
               if (!saved) {
                 const owned = cleanupOwnedJob();
                 if (owned && modalRefs && !modalRefs.closed) {
@@ -704,13 +556,12 @@ export function createLlmCorrectionController(deps) {
               }
               jobRef.baselineReviews = baselineReviews;
               jobRef.baselineTextByOrd = baselineTextByOrd;
-              jobRef.startDraftSeq = state.transcriptDraftSeq;
+              jobRef.startDraftSeq = svc.sync.draftSeq;
               jobRef.batchPath = String(state.detail?.path || jobRef.batchPath || "");
 
               const startRes = await api.post(`/api/batches/${encodeURIComponent(llmSnap.batchId)}/llm-correct`, payload);
-              if (activeLlmCorrectJob?.token !== reqToken) {
-                return;
-              }
+              if (activeLlmCorrectJob?.token !== reqToken) return;
+
               if (startRes && typeof startRes === "object") {
                 const respJobId = startRes.job_id ?? startRes.id;
                 if (respJobId !== undefined && respJobId !== null && String(respJobId).trim() !== "") {
@@ -727,7 +578,7 @@ export function createLlmCorrectionController(deps) {
                 if (syncStatus === "complete" || syncStatus === "error") {
                   jobRef.submitted = true;
                   jobRef.earlyEvents = [];
-                  _handleLlmCorrectionProgress({
+                  handleLlmCorrectionProgress({
                     ...startRes,
                     status: syncStatus,
                     batch: startRes.batch ?? jobRef.batch,
@@ -749,11 +600,8 @@ export function createLlmCorrectionController(deps) {
                     if (msgEl) msgEl.textContent = startRes.error || startRes.message || "未能启动 LLM 字幕纠偏";
                     restoreControls();
                   }
-                  if (startRes.error) {
-                    toast.error(`LLM 字幕纠偏失败：${startRes.error}`, 5500);
-                  } else if (startRes.message) {
-                    toast.info(startRes.message, 4200);
-                  }
+                  if (startRes.error) toast.error(`LLM 字幕纠偏失败：${startRes.error}`, 5500);
+                  else if (startRes.message) toast.info(startRes.message, 4200);
                   return;
                 }
               }
@@ -761,7 +609,7 @@ export function createLlmCorrectionController(deps) {
               const bufferedEvents = Array.isArray(jobRef.earlyEvents) ? jobRef.earlyEvents.splice(0) : [];
               for (const earlyEv of bufferedEvents) {
                 if (activeLlmCorrectJob !== jobRef) break;
-                _handleLlmCorrectionProgress(earlyEv);
+                handleLlmCorrectionProgress(earlyEv);
               }
               if (activeLlmCorrectJob === jobRef && jobRef.reconnectedBeforeSubmit) {
                 try {
@@ -769,23 +617,20 @@ export function createLlmCorrectionController(deps) {
                   if (activeLlmCorrectJob === jobRef && handleLlmCorrectionReconnect(probe?.activity ?? null)) {
                     if (state.currentBatch && !state.batchSwitching && !state.segmentOpBusy) {
                       const targetBatch = state.currentBatch;
-                      if (state.saveTimer) {
-                        clearTimeout(state.saveTimer);
-                        state.saveTimer = null;
-                      }
+                      svc.sync.cancelSaveTimer();
                       const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
                       if (state.currentBatch === targetBatch) {
-                        const mergeInfo = _mergeServerDetailWithLocalDirty(latestDetail, {
+                        const mergeInfo = svc.sync.mergeServerDetail(latestDetail, {
                           keepSpeaker: true,
-                          keepOrdinal: _seg()?.ordinal ?? null,
+                          keepOrdinal: svc.seg()?.ordinal ?? null,
                           preserveUndo: true,
                           preserveSelection: true,
                         });
                         if (mergeInfo.droppedCount > 0) {
                           toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
                         }
-                        if (mergeInfo.hasLocalDirty && !_isRegroupPending()) {
-                          await saveReviewsNow(true);
+                        if (mergeInfo.hasLocalDirty && !svc.isRegroupPending()) {
+                          await svc.sync.saveNow(true);
                         }
                       }
                     }
@@ -810,13 +655,10 @@ export function createLlmCorrectionController(deps) {
         },
       ],
       onMount: ({ body, close }) => {
-        const gotoBtn = body.querySelector("#llm-goto-settings-btn");
-        if (gotoBtn) {
-          gotoBtn.addEventListener("click", () => {
-            close();
-            switchView?.("settings", { focusSection: "llm" });
-          });
-        }
+        body.querySelector("#llm-goto-settings-btn")?.addEventListener("click", () => {
+          close();
+          switchView?.("settings", { focusSection: "llm" });
+        });
 
         const scopeList = body.querySelector("#llm-scope-list");
         scopeList?.addEventListener("change", (ev) => {
@@ -863,9 +705,7 @@ export function createLlmCorrectionController(deps) {
       },
       onClose: () => {
         untrackModal();
-        if (modalRefs) {
-          modalRefs.closed = true;
-        }
+        if (modalRefs) modalRefs.closed = true;
       },
     });
     if (modalHandle === null) untrackModal();
@@ -874,9 +714,9 @@ export function createLlmCorrectionController(deps) {
   return {
     isBusy: () => llmCorrectBusy,
     getActiveJob: () => activeLlmCorrectJob,
-    syncLlmCorrectButton: _syncLlmCorrectButton,
-    hasSubtitleContext: _hasSubtitleContext,
-    handleLlmCorrectionProgress: _handleLlmCorrectionProgress,
+    syncLlmCorrectButton,
+    hasSubtitleContext,
+    handleLlmCorrectionProgress,
     handleLlmCorrectionReconnect,
     openLlmCorrectionModal,
   };

@@ -1,26 +1,5 @@
 /**
  * Voice Extractor Studio — Review Deck Inline Video Sync Controller
- * Extracted from launcher/web/review.js (L1289-L1451).
- *
- * Required & optional dependencies (`deps`):
- * - deps.container {HTMLElement}
- *     Review view root container used to query #deck-video-player,
- *     #deck-video-toggle-wrap, #deck-video-toggle, and #deck-video-panel.
- * - deps.state {Object}
- *     Shared review view state object:
- *       - reads:  state.videoPreviewEnabled, state.speed
- *       - writes: state.loadedVideoSrc, state.videoTimeOffset
- *       - reads (fallback only when deps.getReview is omitted): state.reviews
- * - deps.deck {Object}
- *     WaveformDeck instance providing `deck.isPlaying()` and `deck.currentTime`.
- * - deps.getReview {(seg: Object | null) => Object | null} [optional]
- *     Review record resolver (maps to `_rev` in review.js). Reads
- *     `boundary_adjust.left_delta` / `right_delta` when computing video slices.
- *     Defaults to `(seg) => (seg ? state.reviews?.[String(seg.ordinal)] || null : null)`.
- * - deps.mediaUrl {(filePath: string) => string}
- *     URL builder for direct clip playback or fallback when videoSliceUrl is unavailable.
- * - deps.videoSliceUrl {(filePath: string, start: number, end: number) => string} [optional]
- *     URL builder for time-sliced video playback; falls back to deps.mediaUrl if not a function.
  */
 
 const VIDEO_SLICE_MAX_SEC = 120.0;
@@ -28,7 +7,7 @@ const VIDEO_SLICE_MIN_SEC = 0.15;
 const VIDEO_DRIFT_TOLERANCE_SEC = 0.18;
 const VIDEO_RANGE_EPSILON_SEC = 0.02;
 
-function _safeSeek(videoEl, targetSec) {
+function safeSeek(videoEl, targetSec) {
   try {
     videoEl.currentTime = targetSec;
   } catch {
@@ -36,26 +15,15 @@ function _safeSeek(videoEl, targetSec) {
   }
 }
 
-function _seekIfDrifted(videoEl, targetSec) {
+function seekIfDrifted(videoEl, targetSec) {
   if (!videoEl.seeking && Math.abs((videoEl.currentTime || 0) - targetSec) > VIDEO_DRIFT_TOLERANCE_SEC) {
-    _safeSeek(videoEl, targetSec);
+    safeSeek(videoEl, targetSec);
   }
 }
 
-export function createVideoSyncController(deps = {}) {
-  const {
-    container,
-    state,
-    deck,
-    getReview,
-    mediaUrl,
-    videoSliceUrl,
-  } = deps;
-
-  const resolveReview =
-    typeof getReview === "function"
-      ? getReview
-      : (seg) => (seg ? state.reviews?.[String(seg.ordinal)] || null : null);
+export function createVideoSyncController(svc) {
+  const { container, state, deck, ctx } = svc;
+  const { mediaUrl, videoSliceUrl } = ctx;
 
   function getVideoEl() {
     return container.querySelector("#deck-video-player");
@@ -104,7 +72,7 @@ export function createVideoSyncController(deps = {}) {
     }
     if (!videoEl) return;
 
-    const adj = resolveReview(seg)?.boundary_adjust;
+    const adj = svc.rev(seg)?.boundary_adjust;
     const leftDelta = adj && typeof adj === "object" ? Number(adj.left_delta || 0) : 0;
     const rightDelta = adj && typeof adj === "object" ? Number(adj.right_delta || 0) : 0;
 
@@ -153,9 +121,7 @@ export function createVideoSyncController(deps = {}) {
     const rawCur = videoTargetTime(deck.currentTime);
     const hasDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0;
     const target = Math.max(0, hasDur ? Math.min(videoEl.duration, rawCur) : rawCur);
-    if (videoEl.readyState >= 1) {
-      _seekIfDrifted(videoEl, target);
-    }
+    if (videoEl.readyState >= 1) seekIfDrifted(videoEl, target);
     if (playing) {
       if (rawCur >= -VIDEO_RANGE_EPSILON_SEC && (!hasDur || rawCur <= videoEl.duration + VIDEO_RANGE_EPSILON_SEC)) {
         if (videoEl.readyState >= 1 && videoEl.paused) {
@@ -175,7 +141,7 @@ export function createVideoSyncController(deps = {}) {
     const rawCur = videoTargetTime(targetSec);
     const hasDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0;
     const clamped = Math.max(0, hasDur ? Math.min(videoEl.duration, rawCur) : rawCur);
-    _safeSeek(videoEl, clamped);
+    safeSeek(videoEl, clamped);
   }
 
   function syncVideoTime(curSec) {
@@ -187,16 +153,14 @@ export function createVideoSyncController(deps = {}) {
     if (deck.isPlaying()) {
       if (rawCur < -VIDEO_RANGE_EPSILON_SEC || (hasDur && rawCur > videoEl.duration + VIDEO_RANGE_EPSILON_SEC)) {
         if (!videoEl.paused) videoEl.pause();
-        _seekIfDrifted(videoEl, target);
+        seekIfDrifted(videoEl, target);
         return;
       }
       if (videoEl.playbackRate !== state.speed) videoEl.playbackRate = state.speed;
-      _seekIfDrifted(videoEl, target);
-      if (videoEl.paused) {
-        videoEl.play().catch(() => {});
-      }
+      seekIfDrifted(videoEl, target);
+      if (videoEl.paused) videoEl.play().catch(() => {});
     } else {
-      _seekIfDrifted(videoEl, target);
+      seekIfDrifted(videoEl, target);
     }
   }
 
