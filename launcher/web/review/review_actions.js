@@ -3,6 +3,7 @@
  */
 
 import { hasValidKeepSegment, mergeIntervals } from "../waveform.js";
+import { segAudioIdentity } from "./undo_controller.js";
 
 export function createReviewActions(svc) {
   const { state, deck, ctx } = svc;
@@ -443,6 +444,7 @@ export function createReviewActions(svc) {
     const opSnap = {
       batchId: state.currentBatch,
       ordinal: seg.ordinal,
+      identity: segAudioIdentity(seg),
       target,
       affectedPath: seg.path || seg.file || seg.audio_file || "",
       prevOrd: seg.ordinal,
@@ -478,6 +480,10 @@ export function createReviewActions(svc) {
         }
         if (!(await svc.seed.flushSeedSaves())) {
           toast.error("选种状态保存存在失败，已取消改归人物，请确认后重试");
+          svc.deckView.syncDecisionGridState();
+          return;
+        }
+        if (!svc.ops.resolveTargetIndices(opSnap.batchId, [opSnap])) {
           svc.deckView.syncDecisionGridState();
           return;
         }

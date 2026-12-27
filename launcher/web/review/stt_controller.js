@@ -3,6 +3,8 @@
  * Single per-segment lifecycle record: idle -> debouncing -> starting -> running -> terminal.
  */
 
+import { segAudioIdentity } from "./undo_controller.js";
+
 const RECENT_CACHE_TTL_MS = 15000;
 
 function round4(v, zeroEps = 0) {
@@ -19,9 +21,22 @@ function normSttPath(v) {
 
 function segSttPath(seg) {
   if (!seg || typeof seg !== "object") return "";
-  const p = normSttPath(seg.relative || seg.audio_file || seg.path || seg.file || "");
-  if (p) return p;
-  return seg.filename ? `file:${String(seg.filename).trim()}` : "";
+  const { audio_rel, file_name } = segAudioIdentity(seg);
+  const p = normSttPath(audio_rel || seg.audio_file || seg.path || seg.file);
+  return p || (file_name ? `file:${file_name}` : "");
+}
+
+function indexBatchAudio(segments) {
+  const byOrdinal = new Map();
+  const uniqueOrdinal = new Map();
+  for (const seg of segments || []) {
+    const path = segSttPath(seg);
+    const ord = Number(seg.ordinal);
+    if (!path || !Number.isInteger(ord) || ord < 1) continue;
+    byOrdinal.set(ord, path);
+    uniqueOrdinal.set(path, uniqueOrdinal.has(path) ? null : ord);
+  }
+  return { byOrdinal, uniqueOrdinal };
 }
 
 function parseSttKey(key) {
@@ -260,19 +275,25 @@ export function createSttController(svc) {
     }
   }
 
-  function clearStartTokenIfMatches(key, token) {
-    if (!key || !token) return;
-    const rec = entries.get(key);
-    if (rec && rec.startToken === token) {
-      if (rec.startSig && !rec.editSig) rec.reqDraftSeq = null;
-      rec.startToken = 0;
-      rec.startSig = "";
-      syncRecord(key, rec);
-    }
+  function clearStartToken(key, rec = entries.get(key)) {
+    if (!rec?.startToken) return;
+    if (rec.startSig && !rec.editSig) rec.reqDraftSeq = null;
+    rec.startToken = 0;
+    rec.startSig = "";
+    syncRecord(key, rec);
   }
 
-  function clearStartToken(key) {
-    clearStartTokenIfMatches(key, entries.get(key)?.startToken);
+  function clearRequestStartTokens(token, key, oKey) {
+    if (!token) return;
+    if (entries.get(key)?.startToken === token && entries.get(oKey)?.startToken === token) {
+      clearStartToken(key);
+      clearStartToken(oKey);
+      return;
+    }
+    // A detail refresh can migrate a key during POST. Batch requests also share one token.
+    for (const [liveKey, rec] of entries) {
+      if (rec.startToken === token) clearStartToken(liveKey, rec);
+    }
   }
 
   // ==========================================================================
@@ -549,14 +570,15 @@ export function createSttController(svc) {
     return Boolean(rec && (rec.timerId !== null || rec.job !== null || rec.startToken > 0 || Boolean(rec.editSig)));
   }
 
-  function hasPendingForExport(speakerFilter = "", batchName = state.currentBatch) {
+  function hasPendingForExport(speakerFilter = "", batchName = state.currentBatch, { includeAccepted = false } = {}) {
     const segs = Array.isArray(state.detail?.segments) ? state.detail.segments : [];
     const targetSpeaker = String(speakerFilter || "").trim();
     for (const seg of segs) {
       if (!seg) continue;
       if (targetSpeaker && String(seg.speaker_label || "").trim() !== targetSpeaker) continue;
       const rev = svc.rev(seg);
-      if (rev?.label !== "correct" && rev?.label !== "partial") continue;
+      const accepted = includeAccepted && !rev?.label && (seg.row?.accepted ?? (seg.view === "A"));
+      if (!accepted && rev?.label !== "correct" && rev?.label !== "partial") continue;
       if (hasPendingForSegment(seg, batchName)) return true;
     }
     return false;
@@ -721,9 +743,6 @@ export function createSttController(svc) {
         recAfter?.startToken !== reqToken ||
         (liveOrdKey && entries.get(liveOrdKey)?.startToken !== reqToken);
 
-      clearStartTokenIfMatches(activeKey, reqToken);
-      clearStartTokenIfMatches(liveOrdKey, reqToken);
-
       if (res?.needs_install) {
         clearActiveEditByToken(activeKey, reqToken);
         return false;
@@ -746,11 +765,11 @@ export function createSttController(svc) {
       }
       return true;
     } catch (err) {
-      clearStartTokenIfMatches(activeKey, reqToken);
-      clearStartTokenIfMatches(liveOrdKey, reqToken);
       if (!isRaw) clearActiveEditByToken(activeKey, reqToken);
       console.debug("[review] auto edit STT skipped:", err);
       return false;
+    } finally {
+      clearRequestStartTokens(reqToken, activeKey, liveOrdKey);
     }
   }
 
@@ -918,6 +937,7 @@ export function createSttController(svc) {
       body.ordinals = normalizeOrdinals(explicitOrdinals);
     }
 
+    const initialAudio = body.ordinals && indexBatchAudio(state.detail?.segments);
     const initialTargetSeg =
       targetOrd != null ? (state.detail?.segments || []).find((s) => Number(s.ordinal) === targetOrd) : null;
     let targetKey = initialTargetSeg ? segKey(initialTargetSeg, batchName) : "";
@@ -938,14 +958,7 @@ export function createSttController(svc) {
     let batchReqToken = 0;
     let startTerminalSeq = 0;
 
-    const clearManualPending = () => {
-      clearActiveEditByToken(targetKey, manualEditToken);
-      if (targetKey && currentReqToken) clearStartTokenIfMatches(targetKey, currentReqToken);
-      for (const ordCandidate of [targetOrd, activeOrd]) {
-        const oKey = ordKey(ordCandidate, batchName);
-        if (oKey && currentReqToken) clearStartTokenIfMatches(oKey, currentReqToken);
-      }
-    };
+    const clearManualPending = () => clearActiveEditByToken(targetKey, manualEditToken);
 
     try {
       const saved = await svc.sync.flushPendingSave();
@@ -979,10 +992,24 @@ export function createSttController(svc) {
         }
       } else if (effectiveScope !== "current") {
         batchReqToken = ++reqSeq;
-        const candidateSet = Array.isArray(body.ordinals) ? new Set(body.ordinals.map(Number)) : null;
+        const candidateSet = initialAudio && new Set();
+        if (initialAudio) {
+          const liveAudio = indexBatchAudio(state.detail.segments);
+          for (const ord of body.ordinals) {
+            const path = initialAudio.byOrdinal.get(ord);
+            if (!path) continue;
+            const mappedOrd = liveAudio.uniqueOrdinal.get(path);
+            // Duplicate paths are safe only when the original ordinal still matches.
+            if (liveAudio.byOrdinal.get(ord) === path) candidateSet.add(ord);
+            else if (mappedOrd && initialAudio.uniqueOrdinal.get(path) === ord) candidateSet.add(mappedOrd);
+          }
+          body.ordinals = [];
+        }
         for (const s of state.detail.segments || []) {
           if (candidateSet && !candidateSet.has(Number(s.ordinal))) continue;
-          if (!candidateSet && effectiveScope !== "all_missing" && !svc.segMatchesActiveSpeaker(s)) continue;
+          if (body.speaker && s.speaker_label !== body.speaker) continue;
+          if (effectiveScope === "missing_unassigned" && !svc.isRemainingSegment(s)) continue;
+          if (candidateSet && svc.REJECT_LABELS.has(svc.rev(s)?.label)) continue;
           if (s.stt_pending || (!isForce && !isSegTranscriptEmpty(s))) continue;
           const sig = editSignature(svc.rev(s));
           const sKey = segKey(s, batchName);
@@ -990,7 +1017,12 @@ export function createSttController(svc) {
           if (!sKey || rec?.startToken || rec?.editSig) continue;
           if (isForce) cancelAuto(sKey);
           setStartToken(sKey, ordKey(s.ordinal, batchName), batchReqToken, sig);
+          if (candidateSet) body.ordinals.push(Number(s.ordinal));
           if (sig) entries.get(sKey).reqDraftSeq = requestDraftSeq;
+        }
+        if (candidateSet && !body.ordinals.length) {
+          toast.info("所选片段已变更或无需识别，请确认后重试", 2400);
+          return;
         }
       }
 
@@ -998,7 +1030,7 @@ export function createSttController(svc) {
       if (res && res.needs_install) {
         clearManualPending();
         openInstallModal?.(res, {
-          onInstalled: () => triggerBatchStt(effectiveScope, ordinal, explicitOrdinals, { force: isForce }),
+          onInstalled: () => triggerBatchStt(effectiveScope, body.ordinal, body.ordinals, { force: isForce }),
         });
         return;
       }
@@ -1041,9 +1073,10 @@ export function createSttController(svc) {
                 rec?.startToken !== batchReqToken ||
                 entries.get(sOrdKey)?.startToken !== batchReqToken
               ) continue;
+              const sig = editSignature(svc.rev(s));
+              if (sig !== rec.startSig) continue;
+              if (!isForce) cancelAuto(sKey);
               if (isForce || isSegTranscriptEmpty(s)) {
-                const sig = editSignature(svc.rev(s));
-                if (sig !== rec.startSig) continue;
                 if (sig) {
                   if (rec.timerId === null && (!rec.editSig || editSigMatches(rec.editSig, sig))) {
                     const hadExisting = Boolean(rec.editSig);
@@ -1060,10 +1093,6 @@ export function createSttController(svc) {
               }
             }
           }
-          if (targetKey && currentReqToken) clearStartTokenIfMatches(targetKey, currentReqToken);
-          const bodyOrdKey = ordKey(body.ordinal, batchName);
-          if (bodyOrdKey && currentReqToken) clearStartTokenIfMatches(bodyOrdKey, currentReqToken);
-
           svc.list.renderVirtualRows();
           const curSeg = svc.seg();
           if (curSeg && ordSet.has(Number(curSeg.ordinal)) && curSeg.stt_pending) {
@@ -1093,12 +1122,7 @@ export function createSttController(svc) {
       clearManualPending();
       toast.error(`启动台词识别失败：${err.message}`);
     } finally {
-      // The lifecycle table also covers keys migrated by a detail refresh during POST.
-      if (batchReqToken) {
-        for (const [key, rec] of entries) {
-          if (rec.startToken === batchReqToken) clearStartTokenIfMatches(key, batchReqToken);
-        }
-      }
+      clearRequestStartTokens(currentReqToken || batchReqToken, targetKey, ordKey(activeOrd, batchName));
       triggerBusy = false;
       syncButton();
     }
@@ -1344,7 +1368,7 @@ export function createSttController(svc) {
 
   function replayCachedEvents(
     detail,
-    { mergedPendingDraftKey = "", recentSavedAppliedKeys = new Set(), reqStartTermSeq = null } = {}
+    { mergedPendingDraftKey = "", recentSavedAppliedKeys = new Set(), reqStartTermSeq = null, reqStartTokenSeq = null } = {}
   ) {
     if (!entries.size && !terminalCache.size) return;
     // Error and cancellation events have no payload cache. Their sequence still
@@ -1353,10 +1377,12 @@ export function createSttController(svc) {
       const key = segKey(seg, detail.name);
       const rec = entries.get(key);
       if (!rec) continue;
-      if (reqStartTermSeq !== null && rec.terminalSeq > reqStartTermSeq) {
+      if (reqStartTokenSeq !== null && rec.activeToken > reqStartTokenSeq) {
+        seg.stt_pending = true;
+      } else if (reqStartTermSeq !== null && rec.terminalSeq > reqStartTermSeq) {
         if (rec.activeToken && !rec.startToken) seg.stt_pending = true;
         else if (!rec.editSig && !rec.startToken) seg.stt_pending = false;
-      } else if (!seg.stt_pending && !rec.editSig && !rec.startToken && rec.activeToken) {
+      } else if (!seg.stt_pending && !rec.editSig && !rec.startToken && rec.activeToken > 0) {
         rec.activeToken = 0;
         syncRecord(key, rec);
       }
@@ -1618,7 +1644,7 @@ export function createSttController(svc) {
     flushPendingAuto,
     triggerBatchStt,
     handleToolbarClick,
-    getTerminalEventSeq: () => terminalEventSeq,
+    snapshotRequestCursor: () => ({ termSeq: terminalEventSeq, tokenSeq: reqSeq }),
     replayCachedEvents,
     handleEvent,
     syncButton,

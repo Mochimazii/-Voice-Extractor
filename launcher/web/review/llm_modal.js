@@ -53,30 +53,16 @@ export function createLlmCorrectionController(svc) {
     return true;
   }
 
-  async function refreshAfterLlmReconnect(targetBatch) {
-    svc.sync.cancelSaveTimer();
+  async function refreshAfterLlmReconnect() {
+    const targetBatch = state.currentBatch;
     try {
-      const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
-      if (state.currentBatch !== targetBatch) return;
-      const mergeInfo = svc.sync.mergeServerDetail(latestDetail, {
-        keepSpeaker: true,
-        keepOrdinal: svc.seg()?.ordinal ?? null,
-        preserveUndo: true,
-        preserveSelection: true,
-      });
-      if (mergeInfo.droppedCount > 0) {
-        toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
-      }
-      if (mergeInfo.hasLocalDirty && !svc.isRegroupPending()) {
-        await svc.sync.saveNow(true);
-      }
+      if (!(await svc.reloadAndMergeCurrentBatch())) return false;
     } catch (err) {
-      if (state.currentBatch !== targetBatch) return;
-      if (svc.sync.isDirty() && !svc.sync.hasSaveTimer()) svc.sync.scheduleSave(350);
-      toast.warn(`连接已恢复，但刷新当前批次失败：${err.message}`, 4800);
-      return;
+      if (state.currentBatch === targetBatch) toast.warn(`连接已恢复，但刷新当前批次失败：${err.message}`, 4800);
+      return false;
     }
     toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
+    return true;
   }
 
   function handleLlmCorrectionProgress(ev) {
@@ -641,9 +627,7 @@ export function createLlmCorrectionController(svc) {
                 try {
                   const probe = await api.get("/api/jobs/state");
                   if (activeLlmCorrectJob === jobRef && handleLlmCorrectionReconnect(probe?.activity ?? null)) {
-                    if (state.currentBatch && !state.batchSwitching && !state.segmentOpBusy) {
-                      await refreshAfterLlmReconnect(state.currentBatch);
-                    }
+                    await refreshAfterLlmReconnect();
                   }
                 } catch {
                   // ignore transient post-reconnect probe failure
@@ -727,6 +711,7 @@ export function createLlmCorrectionController(svc) {
     hasSubtitleContext,
     handleLlmCorrectionProgress,
     handleLlmCorrectionReconnect,
+    refreshAfterLlmReconnect,
     openLlmCorrectionModal,
   };
 }

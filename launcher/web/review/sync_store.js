@@ -87,8 +87,11 @@ function hasNewServerContent(baseEntry, srvEntry, stt) {
   ];
   return fields.some((field) => {
     const value = srvEntry[field];
-    if (value == null || (typeof value === "string" && !value.trim())) return false;
-    if (typeof value === "object" && !Object.keys(value).length) return false;
+    if (value == null || !Object.hasOwn(srvEntry, field)) return false;
+    if (field !== "revised_text" && field !== "partial_text") {
+      if (typeof value === "string" && !value.trim()) return false;
+      if (typeof value === "object" && !Object.keys(value).length) return false;
+    }
     return JSON.stringify(value) !== JSON.stringify(baseEntry?.[field]);
   });
 }
@@ -185,7 +188,7 @@ export function createSyncStore(svc) {
 
   const saveQueue = createSerialQueue();
   const dirtyVersions = new Map();
-  const deletedFiles = new Map();
+  const deletedIdentities = new Map();
   const manualVersions = new Map();
   const recentSaved = new Map();
 
@@ -263,21 +266,17 @@ export function createSyncStore(svc) {
     const seq = dirtySeq;
     if (ords !== null && ords !== undefined) {
       const list = Array.isArray(ords) || ords instanceof Set ? ords : [ords];
-      let filenames;
+      let segmentsByOrdinal;
       for (const rawOrd of list) {
         const ordNum = Number(rawOrd);
         if (!Number.isFinite(ordNum)) continue;
         if (seq >= (dirtyVersions.get(ordNum) || 0)) {
           dirtyVersions.set(ordNum, seq);
           if (state.reviews[ordNum]) {
-            deletedFiles.delete(ordNum);
+            deletedIdentities.delete(ordNum);
           } else {
-            let filename = state.detail?.reviews?.[ordNum]?.filename;
-            if (!filename) {
-              filenames ??= new Map((state.detail?.segments || []).map((s) => [Number(s.ordinal), s.filename]));
-              filename = filenames.get(ordNum);
-            }
-            deletedFiles.set(ordNum, filename);
+            segmentsByOrdinal ??= new Map((state.detail?.segments || []).map((s) => [Number(s.ordinal), s]));
+            deletedIdentities.set(ordNum, svc.stt.segKey(segmentsByOrdinal.get(ordNum)));
           }
         }
       }
@@ -289,7 +288,7 @@ export function createSyncStore(svc) {
     for (const [ord, ver] of [...dirtyVersions.entries()]) {
       if (ver <= snapshotDirtySeq) {
         dirtyVersions.delete(ord);
-        deletedFiles.delete(ord);
+        deletedIdentities.delete(ord);
       }
     }
   }
@@ -344,7 +343,7 @@ export function createSyncStore(svc) {
     savedSeq = dirtySeq;
     if (clearRev) revision = null;
     dirtyVersions.clear();
-    deletedFiles.clear();
+    deletedIdentities.clear();
     recentSaved.clear();
     manualVersions.clear();
   }
@@ -535,11 +534,11 @@ export function createSyncStore(svc) {
           : undefined;
 
       const changedFile = localEntry === undefined
-        ? deletedFiles.has(ordNum) && deletedFiles.get(ordNum) !== liveSeg?.filename
+        ? deletedIdentities.has(ordNum) && deletedIdentities.get(ordNum) !== svc.stt.segKey(liveSeg)
         : localEntry.filename && liveSeg?.filename && localEntry.filename !== liveSeg.filename;
       if (!liveSeg || changedFile) {
         dirtyVersions.delete(ordNum);
-        deletedFiles.delete(ordNum);
+        deletedIdentities.delete(ordNum);
         clearManualTranscriptTracking(ordNum);
         droppedCount += 1;
         continue;
@@ -557,7 +556,7 @@ export function createSyncStore(svc) {
             delete draft.label;
           }
           clearManualTranscriptTracking(ordNum);
-          deletedFiles.delete(ordNum);
+          deletedIdentities.delete(ordNum);
         } else {
           delete mergedReviews[key];
         }
@@ -621,7 +620,10 @@ export function createSyncStore(svc) {
 
   function mergeServerDetail(
     latestDetail,
-    { keepSpeaker = true, keepOrdinal = null, preserveUndo = true, preserveSelection = true, reqStartTermSeq = null } = {}
+    {
+      keepSpeaker = true, keepOrdinal = null, preserveUndo = true, preserveSelection = true,
+      reqStartTermSeq = null, reqStartTokenSeq = null,
+    } = {}
   ) {
     if (!latestDetail || typeof latestDetail !== "object") {
       return {
@@ -681,7 +683,7 @@ export function createSyncStore(svc) {
       revision = normalizeReviewRevision(latestDetail.review_revision);
     }
     if (reqStartTermSeq !== null) {
-      svc.stt.replayCachedEvents(syncedDetail, { reqStartTermSeq });
+      svc.stt.replayCachedEvents(syncedDetail, { reqStartTermSeq, reqStartTokenSeq });
     }
 
     const prevInlineSeg = hasOpenInlineEdit
@@ -912,11 +914,12 @@ export function createSyncStore(svc) {
           } catch (err) {
             if (isReviewConflictError(err)) {
               if (attempt === 0 && state.currentBatch === batchName) {
-                const reqStartTermSeq = svc.stt.getTerminalEventSeq();
+                const { termSeq: reqStartTermSeq, tokenSeq: reqStartTokenSeq } = svc.stt.snapshotRequestCursor();
                 const latestDetail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
                 if (state.currentBatch !== batchName) return false;
                 const mergeInfo = mergeServerDetail(latestDetail, {
                   reqStartTermSeq,
+                  reqStartTokenSeq,
                   keepSpeaker: true,
                   keepOrdinal: svc.seg()?.ordinal ?? null,
                   preserveUndo: true,

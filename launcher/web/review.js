@@ -715,6 +715,7 @@ export function initReviewView(container, ctx) {
     clearMultiSelection,
     renderMultiSelectBar,
     computeDeckNeighbors,
+    reloadAndMergeCurrentBatch,
   };
 
   const cmd = (svc.cmd = createCommandQueue(svc));
@@ -1291,31 +1292,31 @@ export function initReviewView(container, ctx) {
     if (!state.currentBatch || state.batchSwitching || state.segmentOpBusy) return false;
     const targetBatch = state.currentBatch;
     sync.cancelSaveTimer();
-    const reqStartTermSeq = stt.getTerminalEventSeq();
-    let latestDetail;
+    const { termSeq: reqStartTermSeq, tokenSeq: reqStartTokenSeq } = stt.snapshotRequestCursor();
     try {
-      latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+      const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+      if (state.currentBatch !== targetBatch) return false;
+      const mergeInfo = sync.mergeServerDetail(latestDetail, {
+        reqStartTermSeq,
+        reqStartTokenSeq,
+        keepSpeaker: true,
+        keepOrdinal: seg()?.ordinal ?? null,
+        preserveUndo: true,
+        preserveSelection: true,
+      });
+      if (mergeInfo.droppedCount > 0) {
+        toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
+      }
+      if (mergeInfo.hasLocalDirty && !isRegroupPending()) {
+        await sync.saveNow(true);
+      }
+      return true;
     } catch (err) {
       if (state.currentBatch === targetBatch && sync.isDirty() && !sync.hasSaveTimer()) {
         sync.scheduleSave(350);
       }
       throw err;
     }
-    if (state.currentBatch !== targetBatch) return false;
-    const mergeInfo = sync.mergeServerDetail(latestDetail, {
-      reqStartTermSeq,
-      keepSpeaker: true,
-      keepOrdinal: seg()?.ordinal ?? null,
-      preserveUndo: true,
-      preserveSelection: true,
-    });
-    if (mergeInfo.droppedCount > 0) {
-      toast.warn(`有 ${mergeInfo.droppedCount} 句的序号已在后台变更，已保留服务端最新片段`, 4200);
-    }
-    if (mergeInfo.hasLocalDirty && !isRegroupPending()) {
-      await sync.saveNow(true);
-    }
-    return true;
   }
 
   bus.on("theme:change", () => deck.render());
@@ -1357,8 +1358,7 @@ export function initReviewView(container, ctx) {
         }
 
         if (llm.handleLlmCorrectionReconnect(activity)) {
-          reloadedDetail = await reloadAndMergeCurrentBatch();
-          toast.info("连接已恢复，LLM 字幕纠偏已结束并已刷新当前批次", 4800);
+          reloadedDetail = await llm.refreshAfterLlmReconnect();
         }
       } catch {
         // ignore transient reconnect probe error
@@ -1417,6 +1417,13 @@ export function initReviewView(container, ctx) {
     },
     flushBeforeClose: async () => {
       const release = cmd.beginClosing();
+      let released = false;
+      const releaseOnce = () => {
+        if (released) return;
+        released = true;
+        release();
+      };
+      const guardTimer = window.setTimeout(releaseOnce, 14500);
       try {
         for (let round = 0; round < 3; round++) {
           const rOk = await sync.flushPendingSave({ drain: true });
@@ -1428,7 +1435,8 @@ export function initReviewView(container, ctx) {
         }
         return false;
       } finally {
-        release();
+        window.clearTimeout(guardTimer);
+        releaseOnce();
       }
     },
     handleNativeDrop,

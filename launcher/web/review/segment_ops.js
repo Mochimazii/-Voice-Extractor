@@ -611,7 +611,8 @@ export function createSegmentOpsController(svc) {
 
     const opSnap = {
       batchId: state.currentBatch,
-      anchorOrdinal: seg.ordinal,
+      ordinal: seg.ordinal,
+      identity: segAudioIdentity(seg),
       relStart: Number(relStart.toFixed(4)),
       relEnd: Number(relEnd.toFixed(4)),
       targetSpeaker,
@@ -629,9 +630,10 @@ export function createSegmentOpsController(svc) {
       async () => {
         try {
           if (!(await ensureFlushedForOp("收录新句"))) return;
+          if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
           const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/create`, {
-            anchor_ordinal: opSnap.anchorOrdinal,
+            anchor_ordinal: opSnap.ordinal,
             rel_start: opSnap.relStart,
             rel_end: opSnap.relEnd,
             target_speaker: opSnap.targetSpeaker,
@@ -644,7 +646,7 @@ export function createSegmentOpsController(svc) {
             ? res.created_ordinal
             : res?.anchor_ordinal != null
             ? res.anchor_ordinal
-            : opSnap.anchorOrdinal;
+            : opSnap.ordinal;
           const createdSeg =
             res?.created_ordinal != null
               ? (res?.detail?.segments || []).find((s) => Number(s.ordinal) === Number(res.created_ordinal))
@@ -745,7 +747,7 @@ export function createSegmentOpsController(svc) {
     await svc.cmd.runSegmentOp(
       async () => {
         try {
-          svc.stt.cancelAuto(seg);
+          if (svc.stt.getEntry(seg)?.job?.mode === "edit") svc.stt.cancelAuto(seg);
           if (!(await ensureFlushedForOp("剪除区间"))) return;
           if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
@@ -801,6 +803,7 @@ export function createSegmentOpsController(svc) {
   }
 
   return {
+    resolveTargetIndices,
     splitCurrentSegment,
     mergeSelectedSegments,
     isWaveCtxMenuOpen,

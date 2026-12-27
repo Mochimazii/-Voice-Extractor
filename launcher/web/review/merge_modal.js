@@ -319,8 +319,14 @@ export function createCorpusMergeController(svc) {
     if (exportFormat === "rvc") return true;
     for (const entry of entries) {
       if (entry.batch !== state.currentBatch) continue;
-      const speakers = entry.speakers || [""];
-      if (speakers.some((speaker) => svc.stt.hasPendingForExport(speaker, state.currentBatch))) {
+      for (const speaker of entry.speakers || [""]) {
+        const minor = speaker === "_minor_speakers" ||
+          svc.batchSpeakers().some((s) => s.speaker_label === speaker && s.kind === "minor");
+        // Any review decision, including a rejection, disables the main-output fallback.
+        const includeAccepted = !minor && !(state.detail?.segments || []).some(
+          (seg) => svc.segMatchesActiveSpeaker(seg, speaker) && Object.hasOwn(svc.DECISION_MAP, svc.rev(seg)?.label)
+        );
+        if (!svc.stt.hasPendingForExport(speaker, state.currentBatch, { includeAccepted })) continue;
         toast.warn("所选当前批次仍有片段正在自动识别台词，请稍候识别完成后再合并导出");
         return false;
       }
