@@ -179,7 +179,7 @@ def generate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="v1.3.10-bugfixed-2", help="GitHub Release tag for asset URLs")
+    parser.add_argument("--tag", default=f"v{APP_VERSION}", help="GitHub Release tag for asset URLs")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--runtime-cu118-zip", type=Path, help="标准版 CUDA 11.8 运行库 ZIP")
     parser.add_argument("--runtime-cu128-zip", type=Path, help="RTX 50 系 CUDA 12.8 运行库 ZIP")

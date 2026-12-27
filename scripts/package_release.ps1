@@ -14,4 +14,5 @@ $legacySums = Join-Path $taskRoot 'dist\SHA256SUMS.txt'
 if (Test-Path -LiteralPath $legacySums) {
     Remove-Item -LiteralPath $legacySums -Force
 }
-Write-Host 'Release v1.3.10-bugfixed-2 artifacts are ready in dist.'
+$manifest = Get-Content -LiteralPath (Join-Path $taskRoot 'dist\update_manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+Write-Host ('Release v{0} artifacts are ready in dist.' -f $manifest.version)
