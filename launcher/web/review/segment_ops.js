@@ -3,9 +3,11 @@
  */
 
 import { computeKeepSegments, hasValidKeepSegment, mergeIntervals } from "../waveform.js";
+import { segAudioIdentity, segMatchesAudioIdentity } from "./undo_controller.js";
 
 const CREATE_SPAN_MIN_SEC = 0.20;
 const CREATE_SPAN_MAX_SEC = 60.0;
+const STALE_TARGET_HINT = "当前批次片段顺序已在后台变化，已取消操作，请确认片段后重试";
 
 export function createSegmentOpsController(svc) {
   const { container, state, deck, ctx, MIN_KEEP_SEGMENT_SEC } = svc;
@@ -18,6 +20,27 @@ export function createSegmentOpsController(svc) {
       return false;
     }
     return true;
+  }
+
+  // 保存冲突可能刷新整个批次，原序号仍存在也不代表仍指向同一份音频。
+  function resolveTargetIndices(batchId, targets) {
+    const segs = state.detail?.segments || [];
+    const pending = new Map(targets.map(({ ordinal, identity }) => [Number(ordinal), identity]));
+    const indices = [];
+    for (const [idx, seg] of segs.entries()) {
+      const ordinal = Number(seg?.ordinal);
+      const identity = pending.get(ordinal);
+      if (!identity) continue;
+      if (!segMatchesAudioIdentity(seg, identity)) break;
+      indices.push(idx);
+      pending.delete(ordinal);
+      if (!pending.size) break;
+    }
+    if (state.currentBatch !== batchId || indices.length !== targets.length) {
+      toast.warn(STALE_TARGET_HINT);
+      return null;
+    }
+    return indices;
   }
 
   async function splitCurrentSegment() {
@@ -41,6 +64,7 @@ export function createSegmentOpsController(svc) {
     const opSnap = {
       batchId: state.currentBatch,
       ordinal: seg.ordinal,
+      identity: segAudioIdentity(seg),
       splitTime: Number(splitTime.toFixed(4)),
       startAdjust: Number((deck.leftDelta || 0).toFixed(4)),
       endAdjust: Number((deck.rightDelta || 0).toFixed(4)),
@@ -52,6 +76,7 @@ export function createSegmentOpsController(svc) {
       async () => {
         try {
           if (!(await ensureFlushedForOp("切分片段"))) return;
+          if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
           const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/split`, {
             ordinal: opSnap.ordinal,
@@ -97,12 +122,16 @@ export function createSegmentOpsController(svc) {
       return;
     }
     const segs = state.detail.segments || [];
-    const ordinalSet = new Set();
+    const targets = [];
     for (const idx of state.selectedSegIndices) {
       const s = segs[idx];
-      if (s && s.ordinal != null) ordinalSet.add(Number(s.ordinal));
+      if (s?.ordinal == null || !Number.isFinite(Number(s.ordinal))) {
+        toast.warn(STALE_TARGET_HINT);
+        return;
+      }
+      targets.push({ ordinal: Number(s.ordinal), identity: segAudioIdentity(s) });
     }
-    const ordinals = [...ordinalSet].filter(Number.isFinite).sort((a, b) => a - b);
+    const ordinals = targets.map((s) => s.ordinal).sort((a, b) => a - b);
     if (ordinals.length < 2) return;
     const mergeConflict = svc.selectedSegmentsSpeakerConflict();
     if (mergeConflict) {
@@ -113,6 +142,7 @@ export function createSegmentOpsController(svc) {
     const opSnap = {
       batchId: state.currentBatch,
       ordinals,
+      targets,
       prevOrd: svc.seg()?.ordinal ?? ordinals[0],
       prevSpeaker: state.activeSpeaker,
     };
@@ -121,12 +151,8 @@ export function createSegmentOpsController(svc) {
       async () => {
         try {
           if (!(await ensureFlushedForOp("合并片段"))) return;
-          const liveSegs = state.detail?.segments || [];
-          const liveIndices = [];
-          for (const ord of opSnap.ordinals) {
-            const idx = liveSegs.findIndex((s) => Number(s?.ordinal) === Number(ord));
-            if (idx >= 0) liveIndices.push(idx);
-          }
+          const liveIndices = resolveTargetIndices(opSnap.batchId, opSnap.targets);
+          if (!liveIndices) return;
           const liveConflict = svc.selectedSegmentsSpeakerConflict(liveIndices);
           if (liveConflict) {
             toast.warn(liveConflict);
@@ -322,10 +348,16 @@ export function createSegmentOpsController(svc) {
     const targetRole = resolveSpanTargetSpeaker(svc.seg());
     if (!hasMultiSpeakers() || !targetRole || nb.speaker_label === targetRole) return;
 
+    const target = state.detail?.segments?.find((s) => Number(s?.ordinal) === Number(nb.ordinal));
+    if (!target) {
+      toast.warn(STALE_TARGET_HINT);
+      return;
+    }
     const curOrd = svc.seg()?.ordinal ?? null;
     const opSnap = {
       batchId: state.currentBatch,
       ordinal: nb.ordinal,
+      identity: segAudioIdentity(target),
       targetRole,
       curOrd,
       prevOrd: curOrd,
@@ -337,6 +369,7 @@ export function createSegmentOpsController(svc) {
     await svc.cmd.runSegmentOp(async () => {
       try {
         if (!(await ensureFlushedForOp("归入角色"))) return;
+        if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
         const requestSaveSeq = svc.sync.saveSeq;
         const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/reassign`, {
           ordinals: [opSnap.ordinal],
@@ -700,6 +733,7 @@ export function createSegmentOpsController(svc) {
     const opSnap = {
       batchId: state.currentBatch,
       ordinal: seg.ordinal,
+      identity: segAudioIdentity(seg),
       intervals: clean,
       startAdjust: Number((deck.leftDelta || 0).toFixed(4)),
       endAdjust: Number((deck.rightDelta || 0).toFixed(4)),
@@ -711,8 +745,9 @@ export function createSegmentOpsController(svc) {
     await svc.cmd.runSegmentOp(
       async () => {
         try {
-          svc.stt.cancelForSegment(seg, opSnap.ordinal);
+          svc.stt.cancelAuto(seg);
           if (!(await ensureFlushedForOp("剪除区间"))) return;
+          if (!resolveTargetIndices(opSnap.batchId, [opSnap])) return;
           const requestSaveSeq = svc.sync.saveSeq;
           const res = await api.post(`/api/batches/${encodeURIComponent(opSnap.batchId)}/segments/excise`, {
             ordinal: opSnap.ordinal,
@@ -720,6 +755,7 @@ export function createSegmentOpsController(svc) {
             start_adjust: opSnap.startAdjust,
             end_adjust: opSnap.endAdjust,
           });
+          svc.stt.cancelForSegment(seg, opSnap.ordinal);
           deck.clearSpanSelect(false);
           renderSpanBar();
           const ver = Date.now();

@@ -78,6 +78,21 @@ export function restoreMultiSelection(
   }
 }
 
+function hasNewServerContent(baseEntry, srvEntry, stt) {
+  if (!srvEntry) return false;
+  const sig = stt.editSignature(srvEntry);
+  if (sig && sig !== stt.editSignature(baseEntry)) return true;
+  const fields = [
+    "revised_text", "partial_text", "partial_texts", "notes", "language", "language_sig", "stt_edit_sig", "trim",
+  ];
+  return fields.some((field) => {
+    const value = srvEntry[field];
+    if (value == null || (typeof value === "string" && !value.trim())) return false;
+    if (typeof value === "object" && !Object.keys(value).length) return false;
+    return JSON.stringify(value) !== JSON.stringify(baseEntry?.[field]);
+  });
+}
+
 function preserveServerAutoText(localEntry, baseEntry, srvEntry, stt) {
   const localEditSig = stt.editSignature(localEntry);
   const sameEditSig = stt.editSigMatches(localEditSig, stt.editSignature(srvEntry));
@@ -170,6 +185,7 @@ export function createSyncStore(svc) {
 
   const saveQueue = createSerialQueue();
   const dirtyVersions = new Map();
+  const deletedFiles = new Map();
   const manualVersions = new Map();
   const recentSaved = new Map();
 
@@ -247,11 +263,22 @@ export function createSyncStore(svc) {
     const seq = dirtySeq;
     if (ords !== null && ords !== undefined) {
       const list = Array.isArray(ords) || ords instanceof Set ? ords : [ords];
+      let filenames;
       for (const rawOrd of list) {
         const ordNum = Number(rawOrd);
         if (!Number.isFinite(ordNum)) continue;
         if (seq >= (dirtyVersions.get(ordNum) || 0)) {
           dirtyVersions.set(ordNum, seq);
+          if (state.reviews[ordNum]) {
+            deletedFiles.delete(ordNum);
+          } else {
+            let filename = state.detail?.reviews?.[ordNum]?.filename;
+            if (!filename) {
+              filenames ??= new Map((state.detail?.segments || []).map((s) => [Number(s.ordinal), s.filename]));
+              filename = filenames.get(ordNum);
+            }
+            deletedFiles.set(ordNum, filename);
+          }
         }
       }
     }
@@ -262,6 +289,7 @@ export function createSyncStore(svc) {
     for (const [ord, ver] of [...dirtyVersions.entries()]) {
       if (ver <= snapshotDirtySeq) {
         dirtyVersions.delete(ord);
+        deletedFiles.delete(ord);
       }
     }
   }
@@ -316,6 +344,7 @@ export function createSyncStore(svc) {
     savedSeq = dirtySeq;
     if (clearRev) revision = null;
     dirtyVersions.clear();
+    deletedFiles.clear();
     recentSaved.clear();
     manualVersions.clear();
   }
@@ -505,15 +534,33 @@ export function createSyncStore(svc) {
           ? cloneJson(localReviews[key])
           : undefined;
 
-      if (!liveSeg || (localEntry?.filename && liveSeg.filename && localEntry.filename !== liveSeg.filename)) {
+      const changedFile = localEntry === undefined
+        ? deletedFiles.has(ordNum) && deletedFiles.get(ordNum) !== liveSeg?.filename
+        : localEntry.filename && liveSeg?.filename && localEntry.filename !== liveSeg.filename;
+      if (!liveSeg || changedFile) {
         dirtyVersions.delete(ordNum);
-        manualVersions.delete(ordNum);
+        deletedFiles.delete(ordNum);
+        clearManualTranscriptTracking(ordNum);
         droppedCount += 1;
         continue;
       }
 
+      const baseEntry = baseReviews[key] && typeof baseReviews[key] === "object" ? baseReviews[key] : null;
+      const srvEntry = serverReviews[key] && typeof serverReviews[key] === "object" ? serverReviews[key] : null;
       if (localEntry === undefined) {
-        delete mergedReviews[key];
+        if (hasNewServerContent(baseEntry, srvEntry, svc.stt)) {
+          // Removing a partial label changes its audio signature. Only standalone drafts
+          // survive both server validation and automatic transcript reconciliation.
+          const draft = mergedReviews[key];
+          const standalone = draft.revised_text != null || draft.boundary_adjust != null || draft.notes != null;
+          if (draft.label !== "partial" && standalone) {
+            delete draft.label;
+          }
+          clearManualTranscriptTracking(ordNum);
+          deletedFiles.delete(ordNum);
+        } else {
+          delete mergedReviews[key];
+        }
         appliedLocalCount += 1;
         continue;
       }
@@ -521,8 +568,6 @@ export function createSyncStore(svc) {
       if (!localEntry.filename && liveSeg.filename) localEntry.filename = liveSeg.filename;
       localEntry.ordinal = liveSeg.ordinal;
 
-      const baseEntry = baseReviews[key] && typeof baseReviews[key] === "object" ? baseReviews[key] : null;
-      const srvEntry = serverReviews[key] && typeof serverReviews[key] === "object" ? serverReviews[key] : null;
       if (!hasUnsavedTranscriptForOrd(ordNum) && srvEntry) {
         preserveServerAutoText(localEntry, baseEntry, srvEntry, svc.stt);
       }
@@ -576,7 +621,7 @@ export function createSyncStore(svc) {
 
   function mergeServerDetail(
     latestDetail,
-    { keepSpeaker = true, keepOrdinal = null, preserveUndo = true, preserveSelection = true } = {}
+    { keepSpeaker = true, keepOrdinal = null, preserveUndo = true, preserveSelection = true, reqStartTermSeq = null } = {}
   ) {
     if (!latestDetail || typeof latestDetail !== "object") {
       return {
@@ -632,6 +677,12 @@ export function createSyncStore(svc) {
     state.detail = syncedDetail;
     state.reviews = mergedReviews;
     svc.stt.reconcileOnDetail(prevSegsBeforeMerge, nextSegments, state.currentBatch);
+    if (Object.prototype.hasOwnProperty.call(latestDetail, "review_revision")) {
+      revision = normalizeReviewRevision(latestDetail.review_revision);
+    }
+    if (reqStartTermSeq !== null) {
+      svc.stt.replayCachedEvents(syncedDetail, { reqStartTermSeq });
+    }
 
     const prevInlineSeg = hasOpenInlineEdit
       ? prevSegsBeforeMerge.find((s) => Number(s.ordinal) === activeInlineOrd) || null
@@ -647,9 +698,6 @@ export function createSyncStore(svc) {
       svc.list.clearInlineEditState();
     }
 
-    if (Object.prototype.hasOwnProperty.call(latestDetail, "review_revision")) {
-      revision = normalizeReviewRevision(latestDetail.review_revision);
-    }
     if (latestDetail.seed_overrides && typeof latestDetail.seed_overrides === "object" && !svc.seed.hasPendingSeedSaves()) {
       state.seedOverrides = cloneJson(latestDetail.seed_overrides);
     } else if (svc.seed.hasPendingSeedSaves() && Array.isArray(syncedDetail.segments)) {
@@ -854,6 +902,7 @@ export function createSyncStore(svc) {
               }
               saveSeq += 1;
               recordRecentSavedSnapshot(savedSnap);
+              svc.stt.rescheduleStalledAutoJobs();
               if (saveTimer === null && saveQueue.pending <= 1 && !isDirty()) {
                 svc.setSaveIndicator("saved", "已自动保存");
               }
@@ -863,9 +912,11 @@ export function createSyncStore(svc) {
           } catch (err) {
             if (isReviewConflictError(err)) {
               if (attempt === 0 && state.currentBatch === batchName) {
+                const reqStartTermSeq = svc.stt.getTerminalEventSeq();
                 const latestDetail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
                 if (state.currentBatch !== batchName) return false;
                 const mergeInfo = mergeServerDetail(latestDetail, {
+                  reqStartTermSeq,
                   keepSpeaker: true,
                   keepOrdinal: svc.seg()?.ordinal ?? null,
                   preserveUndo: true,
@@ -904,28 +955,27 @@ export function createSyncStore(svc) {
     });
   }
 
-  async function flushPendingSave({ commitInline = true } = {}) {
+  async function flushPendingSave({ commitInline = true, drain = false } = {}) {
     if (commitInline && state.inlineEditOrd !== null) {
       svc.list.commitInlineEdit({ scheduleSave: false });
     }
-    if (!state.currentBatch) return true;
-    if (saveTimer !== null) {
-      return await saveNow(true, { commitInline });
-    }
-    if (saveQueue.pending > 0) {
-      let ok = false;
-      try {
-        ok = await saveQueue.chain;
-      } catch {
-        ok = false;
+    const batchName = state.currentBatch;
+    if (!batchName) return true;
+    // A background flush must leave edits made during its own POST on their debounce timer.
+    if (!drain) {
+      if (saveTimer !== null) return await saveNow(true, { commitInline });
+      if (saveQueue.pending > 0) {
+        const ok = await saveQueue.chain.catch(() => false);
+        if (!ok || state.currentBatch !== batchName) return false;
       }
-      if (!ok) return false;
-      if (saveTimer !== null) {
-        return await saveNow(true, { commitInline });
-      }
+      if (saveTimer !== null || isDirty()) return await saveNow(true, { commitInline });
+      return true;
     }
-    if (isDirty()) {
-      return await saveNow(true, { commitInline });
+    while (saveQueue.pending > 0 || saveTimer !== null || isDirty()) {
+      const ok = saveQueue.pending > 0
+        ? await saveQueue.chain.catch(() => false)
+        : await saveNow(true, { commitInline });
+      if (!ok || state.currentBatch !== batchName) return false;
     }
     return true;
   }

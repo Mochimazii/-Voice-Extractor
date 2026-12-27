@@ -90,6 +90,12 @@ export function createExportPanelController(svc) {
     return svc.stt.hasPendingForExport(speakerFilter, batchName);
   }
 
+  function checkExportStt({ exportFormat, speakerFilter, batchId }) {
+    if (exportFormat === "rvc" || !hasPendingAutoEditSttForExport(speakerFilter, batchId)) return true;
+    toast.warn("仍有片段正在自动识别台词，请稍候识别完成后再导出");
+    return false;
+  }
+
   function setExportProgress(visible, progress, msg) {
     const strip = container.querySelector("#exp-progress-strip");
     if (strip) strip.classList.toggle("is-hidden", !visible);
@@ -152,14 +158,7 @@ export function createExportPanelController(svc) {
     try {
       const saved = await svc.sync.flushPendingSave();
       if (!saved) return;
-
-      if (
-        exportSnap.exportFormat !== "rvc" &&
-        hasPendingAutoEditSttForExport(exportSnap.speakerFilter, exportSnap.batchId)
-      ) {
-        toast.warn("仍有已调边界/混入的片段正在自动识别新台词，请稍候识别完成后再导出");
-        return;
-      }
+      if (!checkExportStt(exportSnap)) return;
 
       let destination = null;
       try {
@@ -181,7 +180,7 @@ export function createExportPanelController(svc) {
         toast.error(err.message);
         return;
       }
-      if (!destination) return;
+      if (!destination || !checkExportStt(exportSnap)) return;
 
       setExportProgress(true, 0.05, "正在导出数据集…");
       await api.post(`/api/batches/${encodeURIComponent(exportSnap.batchId)}/export`, {

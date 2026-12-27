@@ -315,6 +315,19 @@ export function createCorpusMergeController(svc) {
     `;
   }
 
+  function checkMergeStt({ exportFormat, entries }) {
+    if (exportFormat === "rvc") return true;
+    for (const entry of entries) {
+      if (entry.batch !== state.currentBatch) continue;
+      const speakers = entry.speakers || [""];
+      if (speakers.some((speaker) => svc.stt.hasPendingForExport(speaker, state.currentBatch))) {
+        toast.warn("所选当前批次仍有片段正在自动识别台词，请稍候识别完成后再合并导出");
+        return false;
+      }
+    }
+    return true;
+  }
+
   async function openCorpusMergeModal() {
     if (svc.cmd.isInteractionLocked()) return;
     const releaseActionLock = svc.cmd.acquireActionLock();
@@ -764,6 +777,7 @@ export function createCorpusMergeController(svc) {
                 toast.error("当前批次标注尚未保存成功，已取消合并导出，请先重试保存", 5200);
                 return;
               }
+              if (!checkMergeStt(mergeSnap)) return;
               try {
                 dest =
                   mergeSnap.outputMode === "folder"
@@ -787,6 +801,7 @@ export function createCorpusMergeController(svc) {
                 toast.warn("当前已有导出、合并或编辑任务正在进行中");
                 return;
               }
+              if (!checkMergeStt(mergeSnap)) return;
             } finally {
               mergeSubmitting = false;
             }

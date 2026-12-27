@@ -1291,9 +1291,19 @@ export function initReviewView(container, ctx) {
     if (!state.currentBatch || state.batchSwitching || state.segmentOpBusy) return false;
     const targetBatch = state.currentBatch;
     sync.cancelSaveTimer();
-    const latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+    const reqStartTermSeq = stt.getTerminalEventSeq();
+    let latestDetail;
+    try {
+      latestDetail = await api.get(`/api/batches/${encodeURIComponent(targetBatch)}`);
+    } catch (err) {
+      if (state.currentBatch === targetBatch && sync.isDirty() && !sync.hasSaveTimer()) {
+        sync.scheduleSave(350);
+      }
+      throw err;
+    }
     if (state.currentBatch !== targetBatch) return false;
     const mergeInfo = sync.mergeServerDetail(latestDetail, {
+      reqStartTermSeq,
       keepSpeaker: true,
       keepOrdinal: seg()?.ordinal ?? null,
       preserveUndo: true,
@@ -1406,9 +1416,20 @@ export function initReviewView(container, ctx) {
       sync.saveNow(false, { commitInline: true });
     },
     flushBeforeClose: async () => {
-      const rOk = await sync.flushPendingSave();
-      const sOk = await flushSeedSaves();
-      return Boolean(rOk && sOk);
+      const release = cmd.beginClosing();
+      try {
+        for (let round = 0; round < 3; round++) {
+          const rOk = await sync.flushPendingSave({ drain: true });
+          const sOk = await flushSeedSaves();
+          if (!rOk || !sOk) return false;
+          if (!sync.hasSaveTimer() && !sync.isDirty() && !sync.pendingSaves && !seed.hasPendingSeedSaves()) {
+            return true;
+          }
+        }
+        return false;
+      } finally {
+        release();
+      }
     },
     handleNativeDrop,
     onActivate: (options = {}) => {

@@ -276,7 +276,7 @@ function moduleKey(file, spec) {
   return decodeURIComponent(new URL(spec, "https://ve.local/" + file).pathname.slice(1));
 }
 
-function rewriteImports(file, source) {
+function rewriteImports(file, source, importEdits) {
   const tokens = [...moduleTokens(source)];
   let result = "", end = 0;
   for (const [i, { text, index }] of tokens.entries()) {
@@ -288,8 +288,13 @@ function rewriteImports(file, source) {
     const dynamic = prev === "(" && before === "import" && third !== "." && [")", ","].includes(tokens[i + 1]?.text);
     if (!from && !sideEffect && !dynamic) continue;
     const dependency = moduleKey(file, text.slice(1, -1));
+    const edit = importEdits.get(dependency);
+    if (edit) edit.count++;
     result += source.slice(end, index) + JSON.stringify(moduleUrl(dependency));
     end = index + text.length;
+  }
+  for (const { anchor, count } of importEdits.values()) {
+    assert.equal(count, 1, file + " 中需要唯一的模块引用 " + anchor);
   }
   return result + source.slice(end);
 }
@@ -314,10 +319,14 @@ function moduleUrl(file, edits = []) {
   }
   let source = sources.get(file);
   assert.ok(source, "缺少 launcher/web/" + file);
+  const importEdits = new Map();
   for (const [anchor, replacement] of edits) {
     // 旧入口显式传入的模块 URL 也只替换真正的模块引用。
     if (relativeSpecifier.test(anchor)) {
-      cacheModuleUrl(moduleKey(file, anchor.slice(1, -1)), JSON.parse(replacement));
+      const dependency = moduleKey(file, anchor.slice(1, -1));
+      assert.ok(!importEdits.has(dependency), file + " 中重复指定模块接入点 " + anchor);
+      importEdits.set(dependency, { anchor, count: 0 });
+      cacheModuleUrl(dependency, JSON.parse(replacement));
       continue;
     }
     assert.equal(source.split(anchor).length, 2, file + " 中需要唯一的接入点 " + anchor);
@@ -325,7 +334,7 @@ function moduleUrl(file, edits = []) {
   }
   resolvingModules.add(file);
   try {
-    source = rewriteImports(file, source);
+    source = rewriteImports(file, source, importEdits);
     const url = "data:text/javascript;base64," +
       Buffer.from(source + "\n//# sourceURL=launcher/web/" + file + "\n").toString("base64");
     return cacheModuleUrl(file, url);
@@ -709,6 +718,13 @@ await check("S5-1 导入切批关闭部分混入弹窗，旧回调无法覆盖�
 });
 
 const sttKey = (batch, relative, ordinal) => [batch, relative, ordinal].join("\0");
+
+function assertRunningEditStt(h, key, manual, editSig) {
+  const entry = h.stt.getEntry(key);
+  assert.equal(entry?.phase, "running");
+  assert.equal(entry.editSig, editSig);
+  assert.equal(entry.manual, manual);
+}
 
 function boundarySttForFirstSegment(h) {
   h.state.reviews[1] = { ordinal: 1, filename: "1.wav", boundary_adjust: { left_delta: 0.1, right_delta: 0 } };
@@ -1904,6 +1920,27 @@ await check("剪除后保留的干净语音不足 0.35 秒时禁用按钮，直�
   assert.deepEqual(h.requests("POST /api/batches/A/segments/excise"), []);
 });
 
+await check("剪除请求失败保留原音 STT 挂起状态，标准导出仍被拦截", async () => {
+  const h = review();
+  const seg = h.state.detail.segments[0];
+  h.state.reviews[1] = { ordinal: 1, filename: "1.wav", label: "correct" };
+  h.ctx.bus.emit("segment_stt", { batch: "A", ordinal: 1, audio_file: "1.wav", status: "running" });
+  assert.equal(seg.stt_pending, true);
+  const excise = "POST /api/batches/A/segments/excise";
+  h.routes.set(excise, () => { throw new Error("音频写入失败"); });
+  Object.assign(h.deck, { duration: 3, spanSelect: [1, 2] });
+  await h.$("btn-span-excise").fire("click");
+  assert.equal(h.requests(excise).length, 1);
+  assert.match(h.messages.at(-1).message, /剪除区间失败.*音频写入失败/);
+  assert.equal(seg.stt_pending, true);
+  h.$("exp-mode").value = "zip";
+  h.$("exp-format").value = "standard";
+  await h.$("exp-run-btn").fire("click");
+  assert.match(h.messages.at(-1).message, /识别.*导出/);
+  assert.deepEqual(h.requests("POST /api/dialog/save-file"), []);
+  assert.deepEqual(h.requests("POST /api/batches/A/export"), []);
+});
+
 await check("S5-P1-07 带目录的 STT 事件不能按同名文件写入其他人物", async () => {
   const h = review();
   const seg = h.state.detail.segments[0];
@@ -2146,6 +2183,20 @@ await check("S5-v9-5 调完边界后按 Backspace 取消确认，原防抖定时
   assert.deepEqual(h.requests(endpoint), [{ scope: "current", ordinal: 1, auto: true }]);
 });
 
+await check("迟到的原音取消事件不能清除正在运行的边界编辑 STT", async () => {
+  const h = review();
+  const seg = h.state.detail.segments[0];
+  const key = sttKey("A", seg.relative, seg.ordinal);
+  const sig = JSON.stringify([false, .25, 0, []]);
+  h.routes.set("POST /api/batches/A/stt", () => ({ started: true, queued: 1, ordinals: [1] }));
+  await scheduleBoundaryStt(h, .25)();
+  assertRunningEditStt(h, key, false, sig);
+  assert.equal(seg.stt_pending, true);
+  h.ctx.bus.emit("segment_stt", { batch: "A", ordinal: 1, audio_file: "1.wav", status: "cancelled" });
+  assertRunningEditStt(h, key, false, sig);
+  assert.equal(seg.stt_pending, true);
+});
+
 await check("共用 WAV 时 Shift 和边界自动识别都只更新第二句及其编辑语种", async () => {
   const h = review();
   const endpoint = "POST /api/batches/A/stt";
@@ -2160,7 +2211,7 @@ await check("共用 WAV 时 Shift 和边界自动识别都只更新第二句及�
   await h.$("rev-run-stt-btn").fire("click", { shiftKey: true });
   await tick();
   assert.deepEqual(h.requests(endpoint), [{ scope: "current", ordinal: 2 }]);
-  assert.equal(h.stt.getEntry(key).manual, true);
+  assertRunningEditStt(h, key, true, event.edit_sig);
   assert.equal(second.stt_pending, true);
   assert.ok(!first.stt_pending);
   h.ctx.bus.emit("segment_stt", { ...event, auto: false });
@@ -2170,9 +2221,9 @@ await check("共用 WAV 时 Shift 和边界自动识别都只更新第二句及�
   const run = scheduleBoundaryStt(h, .2);
   await run();
   assert.deepEqual(h.requests(endpoint).slice(1), [{ scope: "current", ordinal: 2, auto: true }]);
-  assert.equal(h.stt.getEntry(key).manual, false);
-  assert.equal(h.$("rev-lang-pill").textContent, "ZH");
   const sig = JSON.stringify([false, .2, 0, []]);
+  assertRunningEditStt(h, key, false, sig);
+  assert.equal(h.$("rev-lang-pill").textContent, "ZH");
   h.ctx.bus.emit("segment_stt", {
     ...event, auto: true, edit_sig: sig, text: "第二句自动稿", language: "ja", language_sig: sig, stt_edit_sig: sig,
   });

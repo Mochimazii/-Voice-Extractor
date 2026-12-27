@@ -59,6 +59,11 @@ export function createCommandQueue(svc) {
     };
   }
 
+  function beginClosing() {
+    deck.cancelDrag?.();
+    return acquireActionLock();
+  }
+
   async function runSegmentOp(taskFn, { pause = false } = {}) {
     deck.cancelDrag?.();
     if (pause) deck.pause();
@@ -102,6 +107,7 @@ export function createCommandQueue(svc) {
   return {
     isInteractionLocked,
     acquireActionLock,
+    beginClosing,
     runSegmentOp,
     trackModal,
     closeActiveModal,

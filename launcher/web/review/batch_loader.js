@@ -332,6 +332,7 @@ export function createBatchLoader(svc) {
       deck.stop();
       reqId = ++state.detailReqSeq;
       const saveSeqAtStart = svc.sync.saveSeq;
+      const reqStartTermSeq = svc.stt.getTerminalEventSeq();
       const detail = await api.get(`/api/batches/${encodeURIComponent(batchName)}`);
       if (reqId !== state.detailReqSeq) return false;
       if (batchName === state.currentBatch && svc.sync.saveSeq !== saveSeqAtStart) {
@@ -348,6 +349,7 @@ export function createBatchLoader(svc) {
         preserveUndo,
         preserveSelection,
         ensureVisible,
+        reqStartTermSeq,
         _fromLoadDetail: true,
       });
       syncBatchSelectValue();
@@ -380,6 +382,7 @@ export function createBatchLoader(svc) {
       discardLocalDraft = false,
       _fromLoadDetail = false,
       requestSaveSeq = null,
+      reqStartTermSeq = null,
       prevSpeaker = state.activeSpeaker,
     } = {}
   ) {
@@ -448,7 +451,7 @@ export function createBatchLoader(svc) {
       svc.ops.setToolMode(null);
     }
 
-    svc.stt.replayCachedEvents(detail, { mergedPendingDraftKey, recentSavedAppliedKeys });
+    svc.stt.replayCachedEvents(detail, { mergedPendingDraftKey, recentSavedAppliedKeys, reqStartTermSeq });
     svc.undo.syncUndoButton();
 
     const prevSpeakerBeforeApply = prevSpeaker;

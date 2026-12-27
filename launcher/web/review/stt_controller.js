@@ -81,6 +81,7 @@ export function createSttController(svc) {
         timerId: null,
         job: null,
         startToken: 0,
+        startSig: "",
         activeToken: 0,
         editSig: "",
         manual: false,
@@ -97,7 +98,7 @@ export function createSttController(svc) {
     if (!key || !rec) return null;
     if (rec.timerId !== null) rec.phase = "debouncing";
     else if (rec.job !== null || rec.startToken > 0) rec.phase = "starting";
-    else if (rec.editSig) rec.phase = "running";
+    else if (rec.editSig || rec.activeToken) rec.phase = "running";
     else if (rec.terminalSeq > 0) rec.phase = "terminal";
     else rec.phase = "idle";
 
@@ -249,16 +250,13 @@ export function createSttController(svc) {
     );
   }
 
-  function setStartToken(key, oKey, token) {
-    if (key) {
-      const rec = ensureRecord(key);
+  function setStartToken(key, oKey, token, sig) {
+    for (const k of new Set([key, oKey])) {
+      if (!k) continue;
+      const rec = ensureRecord(k);
       rec.startToken = token;
-      syncRecord(key, rec);
-    }
-    if (oKey && oKey !== key) {
-      const oRec = ensureRecord(oKey);
-      oRec.startToken = token;
-      syncRecord(oKey, oRec);
+      rec.startSig = sig;
+      syncRecord(k, rec);
     }
   }
 
@@ -266,18 +264,15 @@ export function createSttController(svc) {
     if (!key || !token) return;
     const rec = entries.get(key);
     if (rec && rec.startToken === token) {
+      if (rec.startSig && !rec.editSig) rec.reqDraftSeq = null;
       rec.startToken = 0;
+      rec.startSig = "";
       syncRecord(key, rec);
     }
   }
 
   function clearStartToken(key) {
-    if (!key) return;
-    const rec = entries.get(key);
-    if (rec && rec.startToken !== 0) {
-      rec.startToken = 0;
-      syncRecord(key, rec);
-    }
+    clearStartTokenIfMatches(key, entries.get(key)?.startToken);
   }
 
   // ==========================================================================
@@ -320,6 +315,7 @@ export function createSttController(svc) {
     terminalCache.set(cacheKey, {
       ev,
       batch: ev.batch || state.currentBatch,
+      terminalSeq: ev.batch === state.currentBatch ? terminalEventSeq : null,
       ts: now,
       draftSeq: svc.sync.draftSeq,
       blockedManual: Boolean(blockedManual),
@@ -494,6 +490,8 @@ export function createSttController(svc) {
     const sKey = seg ? segKey(seg) : resolveKey(fallbackOrd);
     if (sKey) {
       cancelAuto(sKey);
+      const rec = entries.get(sKey);
+      if (rec) rec.activeToken = 0;
       clearPendingEdit(seg || sKey);
       clearStartToken(sKey);
     }
@@ -575,7 +573,7 @@ export function createSttController(svc) {
   function snapshotActiveTokens() {
     const snap = new Map();
     for (const [key, rec] of entries.entries()) {
-      if (rec.editSig) snap.set(key, rec.activeToken);
+      if (rec.editSig || rec.activeToken) snap.set(key, rec.activeToken);
     }
     return snap;
   }
@@ -587,7 +585,7 @@ export function createSttController(svc) {
     for (const [key, prevToken] of pendingTokensBefore.entries()) {
       if (serverPendingKeys.has(key)) continue;
       const rec = entries.get(key);
-      if (rec && rec.editSig && rec.activeToken === prevToken) {
+      if (rec && !rec.startToken && rec.activeToken === prevToken) {
         rec.editSig = "";
         rec.activeToken = 0;
         rec.manual = false;
@@ -616,8 +614,18 @@ export function createSttController(svc) {
     return !text && !whisper;
   }
 
-  function markSegmentSttPendingUi(seg, batchName) {
+  function markRunning(seg, token = 0) {
     seg.stt_pending = true;
+    const key = segKey(seg);
+    const rec = ensureRecord(key);
+    if (rec) {
+      rec.activeToken = token || rec.startToken || rec.activeToken || ++reqSeq;
+      syncRecord(key, rec);
+    }
+  }
+
+  function markSegmentSttPendingUi(seg, batchName, token) {
+    markRunning(seg, token);
     svc.list.renderVirtualRows();
     if (segKey(svc.seg(), batchName) === segKey(seg, batchName)) {
       svc.setSaveIndicator("stt", "STT 识别中…");
@@ -625,18 +633,16 @@ export function createSttController(svc) {
     syncButton();
   }
 
-  function beginSingleSegRequest(key, oKey, { sig = "", manual = false, trackOrd = true, draftSeq = svc.sync.draftSeq } = {}) {
+  function beginSingleSegRequest(key, oKey, { sig = "", manual = false, draftSeq = svc.sync.draftSeq } = {}) {
     const token = ++reqSeq;
     const startTermSeq = maxTerminalSeq(key, oKey);
-    setStartToken(key, trackOrd ? oKey : "", token);
-    if (key && (sig || manual)) {
+    setStartToken(key, oKey, token, sig);
+    if (key && sig) {
       const rec = ensureRecord(key);
       rec.reqDraftSeq = draftSeq;
-      if (sig) {
-        rec.editSig = sig;
-        rec.activeToken = token;
-        rec.manual = manual;
-      }
+      rec.editSig = sig;
+      rec.activeToken = token;
+      rec.manual = manual;
       syncRecord(key, rec);
     }
     return { token, startTermSeq };
@@ -654,62 +660,49 @@ export function createSttController(svc) {
     }
   }
 
-  async function runAutoJob(job, { switchingBatch = false } = {}) {
-    if (!job || state.currentBatch !== job.batchName || !state.detail) return false;
-    const {
-      mode = "edit",
-      batchName,
-      segKey: jobKey,
-      fallbackOrd,
-      expectedFilename,
-      manualVersion,
-      manualEditSeq,
-      allowPathMigration = true,
-    } = job;
-    const isRaw = mode === "raw";
-    const locateOpts = { allowPathMigration };
+  function eligibleAutoSegment(job) {
+    if (state.currentBatch !== job.batchName || !state.detail || svc.isRegroupPending()) return null;
+    const seg = locateLiveSegByKey(job.segKey, job.fallbackOrd, job.expectedFilename, job);
+    if (!seg) return null;
+    const ord = Number(seg.ordinal);
+    const rev = svc.rev(seg);
+    if (
+      !Number.isFinite(ord) ||
+      svc.REJECT_LABELS.has(rev?.label) ||
+      svc.sync.getManualVersion(ord) > job.manualVersion ||
+      getManualEditSeq(seg) > job.manualEditSeq
+    ) return null;
+    const sig = editSignature(rev);
+    if (job.mode === "raw") {
+      return !seg.stt_pending && !sig && !svc.sync.isInlineEditDirtyForOrd(ord) && isSegTranscriptEmpty(seg) ? seg : null;
+    }
+    return sig && !hasSavedManualEditText(rev) ? seg : null;
+  }
 
-    const dropJob = () => {
-      const r = entries.get(jobKey);
-      if (r && r.job === job) {
-        r.job = null;
-        syncRecord(jobKey, r);
-      }
-    };
+  async function runAutoJob(job, options) {
+    if (!job || entries.get(job.segKey)?.job !== job) return false;
+    // A batch switch can flush the same job while its timer is waiting for a save.
+    if (job.inFlight) return job.inFlight;
+    job.inFlight = dispatchAutoJob(job, options).finally(() => {
+      job.inFlight = null;
+    });
+    return job.inFlight;
+  }
 
-    const isJobStillEligible = (liveSeg) => {
-      if (!liveSeg) return false;
-      const ord = Number(liveSeg.ordinal);
-      if (!Number.isFinite(ord)) return false;
-      const liveKey = segKey(liveSeg, batchName) || jobKey;
-      if (
-        svc.sync.getManualVersion(ord) > manualVersion ||
-        getManualEditSeq(liveKey) > manualEditSeq ||
-        (isRaw && svc.sync.isInlineEditDirtyForOrd(ord))
-      ) {
-        return false;
-      }
-      const liveRev = svc.rev(liveSeg);
-      const sig = editSignature(liveRev);
-      return isRaw ? !liveSeg.stt_pending && !sig && isSegTranscriptEmpty(liveSeg) : Boolean(sig && !hasSavedManualEditText(liveRev));
-    };
-
-    if (!isJobStillEligible(locateLiveSegByKey(jobKey, fallbackOrd, expectedFilename, locateOpts))) {
-      dropJob();
+  async function dispatchAutoJob(job, { switchingBatch = false } = {}) {
+    if (!eligibleAutoSegment(job)) {
+      cancelAuto(job.segKey);
       return false;
     }
 
     const saved = await svc.sync.flushPendingSave({ commitInline: Boolean(switchingBatch) });
-    if (!saved || state.currentBatch !== batchName || !state.detail) return false;
-    if (entries.get(jobKey)?.timerId != null) return false;
-
-    const liveSeg = locateLiveSegByKey(jobKey, fallbackOrd, expectedFilename, locateOpts);
-    if (!isJobStillEligible(liveSeg)) {
-      dropJob();
-      return false;
-    }
-
-    dropJob();
+    // Reconciliation may have migrated the key or replaced the job during the save.
+    const { batchName, segKey: jobKey, expectedFilename, mode } = job;
+    if (entries.get(jobKey)?.job !== job || !saved) return false;
+    const liveSeg = eligibleAutoSegment(job);
+    cancelAuto(jobKey);
+    if (!liveSeg) return false;
+    const isRaw = mode === "raw";
     const liveOrd = Number(liveSeg.ordinal);
     const activeKey = segKey(liveSeg, batchName) || jobKey;
     const liveOrdKey = ordKey(liveOrd, batchName);
@@ -717,7 +710,6 @@ export function createSttController(svc) {
     const { token: reqToken, startTermSeq } = beginSingleSegRequest(activeKey, liveOrdKey, {
       sig: isRaw ? "" : sig,
       manual: false,
-      trackOrd: isRaw,
     });
 
     try {
@@ -727,24 +719,27 @@ export function createSttController(svc) {
       const settledEarly =
         maxTerminalSeq(activeKey, liveOrdKey) > startTermSeq ||
         recAfter?.startToken !== reqToken ||
-        (isRaw && liveOrdKey && entries.get(liveOrdKey)?.startToken !== reqToken);
+        (liveOrdKey && entries.get(liveOrdKey)?.startToken !== reqToken);
 
       clearStartTokenIfMatches(activeKey, reqToken);
-      if (isRaw && liveOrdKey) clearStartTokenIfMatches(liveOrdKey, reqToken);
+      clearStartTokenIfMatches(liveOrdKey, reqToken);
 
-      if (res?.needs_install) return false;
+      if (res?.needs_install) {
+        clearActiveEditByToken(activeKey, reqToken);
+        return false;
+      }
       if (settledEarly || switchingBatch) return true;
 
       if (Number(res?.queued || 0) > 0) {
         if (state.currentBatch !== batchName || !state.detail) return false;
-        const postSeg = locateLiveSegByKey(activeKey, liveOrd, liveSeg.filename || expectedFilename, locateOpts);
+        const postSeg = locateLiveSegByKey(activeKey, liveOrd, liveSeg.filename || expectedFilename, job);
         if (!postSeg) return false;
         if (isRaw) {
           if (!editSignature(svc.rev(postSeg)) && isSegTranscriptEmpty(postSeg)) {
-            markSegmentSttPendingUi(postSeg, batchName);
+            markSegmentSttPendingUi(postSeg, batchName, reqToken);
           }
         } else if (recAfter?.activeToken === reqToken && editSigMatches(editSignature(svc.rev(postSeg)), sig)) {
-          markSegmentSttPendingUi(postSeg, batchName);
+          markSegmentSttPendingUi(postSeg, batchName, reqToken);
         }
       } else if (!isRaw) {
         clearActiveEditByToken(activeKey, reqToken);
@@ -752,10 +747,30 @@ export function createSttController(svc) {
       return true;
     } catch (err) {
       clearStartTokenIfMatches(activeKey, reqToken);
-      if (isRaw && liveOrdKey) clearStartTokenIfMatches(liveOrdKey, reqToken);
+      clearStartTokenIfMatches(liveOrdKey, reqToken);
       if (!isRaw) clearActiveEditByToken(activeKey, reqToken);
       console.debug("[review] auto edit STT skipped:", err);
       return false;
+    }
+  }
+
+  function armAutoJob(rec, job, delayMs) {
+    const timerId = window.setTimeout(() => {
+      const cur = entries.get(job.segKey);
+      if (cur?.job !== job || cur.timerId !== timerId) return;
+      cur.timerId = null;
+      syncRecord(job.segKey, cur);
+      return runAutoJob(job);
+    }, Math.max(0, Number(delayMs) || 0));
+    rec.timerId = timerId;
+    syncRecord(job.segKey, rec);
+  }
+
+  function rescheduleStalledAutoJobs() {
+    for (const [key, rec] of entries) {
+      if (!rec.job || rec.timerId !== null || rec.job.inFlight) continue;
+      if (!eligibleAutoSegment(rec.job)) cancelAuto(key);
+      else armAutoJob(rec, rec.job, 0);
     }
   }
 
@@ -768,6 +783,7 @@ export function createSttController(svc) {
 
     const job = {
       mode,
+      inFlight: null,
       batchName,
       segKey: key,
       fallbackOrd,
@@ -778,17 +794,7 @@ export function createSttController(svc) {
     };
     const rec = ensureRecord(key);
     rec.job = job;
-    const timerId = window.setTimeout(async () => {
-      const cur = entries.get(job.segKey);
-      if (cur && cur.timerId === timerId) {
-        cur.timerId = null;
-        syncRecord(job.segKey, cur);
-      }
-      if (entries.get(job.segKey)?.job !== job) return;
-      await runAutoJob(job);
-    }, Math.max(0, Number(delayMs) || 0));
-    rec.timerId = timerId;
-    syncRecord(key, rec);
+    armAutoJob(rec, job, delayMs);
   }
 
   function scheduleAutoEdit(seg, { delayMs = 450 } = {}) {
@@ -929,6 +935,7 @@ export function createSttController(svc) {
     let manualEditToken = 0;
     let manualEditSig = "";
     let currentReqToken = 0;
+    let batchReqToken = 0;
     let startTerminalSeq = 0;
 
     const clearManualPending = () => {
@@ -942,11 +949,11 @@ export function createSttController(svc) {
 
     try {
       const saved = await svc.sync.flushPendingSave();
-      if (!saved) return;
+      if (!saved || state.currentBatch !== batchName || !state.detail) return;
       const requestDraftSeq = svc.sync.draftSeq;
       const batchStartTerminalSeq = terminalEventSeq;
 
-      if (targetOrd != null && state.currentBatch === batchName && state.detail) {
+      if (targetOrd != null) {
         const targetSeg = targetKey
           ? locateLiveSegByKey(targetKey, targetOrd, targetFilename, { allowPathMigration: targetAllowPathMigration })
           : (state.detail.segments || []).find((s) => Number(s.ordinal) === targetOrd) || null;
@@ -962,7 +969,6 @@ export function createSttController(svc) {
         const started = beginSingleSegRequest(targetKey, activeOrdKey, {
           sig,
           manual: true,
-          trackOrd: true,
           draftSeq: requestDraftSeq,
         });
         currentReqToken = started.token;
@@ -971,26 +977,20 @@ export function createSttController(svc) {
           manualEditToken = currentReqToken;
           manualEditSig = sig;
         }
-      } else if (effectiveScope !== "current" && state.currentBatch === batchName && state.detail) {
+      } else if (effectiveScope !== "current") {
+        batchReqToken = ++reqSeq;
         const candidateSet = Array.isArray(body.ordinals) ? new Set(body.ordinals.map(Number)) : null;
         for (const s of state.detail.segments || []) {
           if (candidateSet && !candidateSet.has(Number(s.ordinal))) continue;
           if (!candidateSet && effectiveScope !== "all_missing" && !svc.segMatchesActiveSpeaker(s)) continue;
-          if (!isForce && !isSegTranscriptEmpty(s)) continue;
+          if (s.stt_pending || (!isForce && !isSegTranscriptEmpty(s))) continue;
           const sig = editSignature(svc.rev(s));
           const sKey = segKey(s, batchName);
-          if (sig && sKey) {
-            if (isForce) {
-              cancelAuto(sKey);
-              const rec = ensureRecord(sKey);
-              rec.reqDraftSeq = requestDraftSeq;
-              syncRecord(sKey, rec);
-            } else {
-              const rec = ensureRecord(sKey);
-              if (rec.reqDraftSeq === null) rec.reqDraftSeq = requestDraftSeq;
-              syncRecord(sKey, rec);
-            }
-          }
+          const rec = entries.get(sKey);
+          if (!sKey || rec?.startToken || rec?.editSig) continue;
+          if (isForce) cancelAuto(sKey);
+          setStartToken(sKey, ordKey(s.ordinal, batchName), batchReqToken, sig);
+          if (sig) entries.get(sKey).reqDraftSeq = requestDraftSeq;
         }
       }
 
@@ -1010,7 +1010,7 @@ export function createSttController(svc) {
         if (state.currentBatch === batchName && Array.isArray(state.detail?.segments)) {
           for (const s of state.detail.segments) {
             const sOrd = Number(s.ordinal);
-            if (!ordSet.has(sOrd)) continue;
+            if (queued <= 0 || !ordSet.has(sOrd)) continue;
             const sKey = segKey(s, batchName);
             const sOrdKey = ordKey(sOrd, batchName);
             const curTermSeq = maxTerminalSeq(sKey, sOrdKey);
@@ -1029,30 +1029,33 @@ export function createSttController(svc) {
                   rec.activeToken === manualEditToken &&
                   editSigMatches(editSignature(svc.rev(s)), manualEditSig)
                 ) {
-                  s.stt_pending = true;
+                  markRunning(s, currentReqToken);
                 }
               } else {
-                s.stt_pending = true;
+                markRunning(s, currentReqToken);
               }
             } else {
-              if (curTermSeq > batchStartTerminalSeq) continue;
+              const rec = entries.get(sKey);
+              if (
+                curTermSeq > batchStartTerminalSeq ||
+                rec?.startToken !== batchReqToken ||
+                entries.get(sOrdKey)?.startToken !== batchReqToken
+              ) continue;
               if (isForce || isSegTranscriptEmpty(s)) {
                 const sig = editSignature(svc.rev(s));
-                if (sig && sKey) {
-                  const rec = ensureRecord(sKey);
+                if (sig !== rec.startSig) continue;
+                if (sig) {
                   if (rec.timerId === null && (!rec.editSig || editSigMatches(rec.editSig, sig))) {
                     const hadExisting = Boolean(rec.editSig);
                     rec.reqDraftSeq = requestDraftSeq;
                     rec.editSig = sig;
-                    rec.activeToken = rec.activeToken || ++reqSeq;
                     rec.manual = isForce ? true : hadExisting ? Boolean(rec.manual) : true;
-                    syncRecord(sKey, rec);
-                    s.stt_pending = true;
+                    markRunning(s, batchReqToken);
                   } else {
                     syncRecord(sKey, rec);
                   }
                 } else {
-                  s.stt_pending = true;
+                  markRunning(s, batchReqToken);
                 }
               }
             }
@@ -1090,6 +1093,12 @@ export function createSttController(svc) {
       clearManualPending();
       toast.error(`启动台词识别失败：${err.message}`);
     } finally {
+      // The lifecycle table also covers keys migrated by a detail refresh during POST.
+      if (batchReqToken) {
+        for (const [key, rec] of entries) {
+          if (rec.startToken === batchReqToken) clearStartTokenIfMatches(key, batchReqToken);
+        }
+      }
       triggerBusy = false;
       syncButton();
     }
@@ -1189,20 +1198,31 @@ export function createSttController(svc) {
     return hasOrd ? segs.findIndex(matchOrd) : -1;
   }
 
-  function recordTerminalEvent(seg, ev, evKey) {
+  function recordTerminalEvent(seg, evKey, eventSig, isEditField) {
+    const keys = new Set([evKey]);
+    if (seg) {
+      keys.add(segKey(seg));
+      keys.add(ordKey(seg.ordinal));
+    }
+    // Check every alias before mutating any of them. An unmatched file must
+    // never settle a request merely because its old ordinal has been reused.
+    for (const key of keys) {
+      if (hasNewerPendingEdit(entries.get(key), eventSig, isEditField)) return false;
+    }
     const termSeq = ++terminalEventSeq;
-    const batchName = ev?.batch || state.currentBatch;
-    const markTerminalOnKey = (k) => {
-      if (!k) return;
-      const rec = ensureRecord(k);
+    for (const key of keys) {
+      if (!key) continue;
+      const rec = ensureRecord(key);
       rec.terminalSeq = termSeq;
       rec.startToken = 0;
-      syncRecord(k, rec);
-    };
-    const sKey = seg ? segKey(seg, batchName) : "";
-    markTerminalOnKey(sKey);
-    if (evKey && evKey !== sKey) markTerminalOnKey(evKey);
-    markTerminalOnKey(ordKey(seg?.ordinal ?? ev?.ordinal, batchName));
+      rec.startSig = "";
+      rec.activeToken = 0;
+      rec.editSig = "";
+      rec.manual = false;
+      rec.reqDraftSeq = null;
+      syncRecord(key, rec);
+    }
+    return true;
   }
 
   function applyEditSttPayload(seg, ev, targetField, localSig, eventSig, { monotonicRevision = false } = {}) {
@@ -1295,8 +1315,13 @@ export function createSttController(svc) {
     }
   }
 
-  function hasNewerPendingEdit(rec, eventSig) {
-    return Boolean(rec?.editSig && eventSig != null && eventSig !== "" && !editSigMatches(rec.editSig, eventSig));
+  function hasNewerPendingEdit(rec, eventSig, isEditField) {
+    if (!rec) return false;
+    if (rec.editSig && (!isEditField || !editSigMatches(rec.editSig, eventSig))) return true;
+    if (rec.startToken) {
+      return rec.startSig ? !isEditField || !editSigMatches(rec.startSig, eventSig) : isEditField;
+    }
+    return Boolean(rec.activeToken && !rec.editSig && isEditField);
   }
 
   function finishLiveEventUi(isCurrent, indicatorMode = null, indicatorText = "") {
@@ -1305,17 +1330,6 @@ export function createSttController(svc) {
       svc.setSaveIndicator(indicatorMode, indicatorText);
     }
     syncButton();
-  }
-
-  function clearMatchingActiveEdit(key, rec, eventSig, { clearReqDraft = false } = {}) {
-    if (!key || !rec) return;
-    if (rec.editSig && (!eventSig || editSigMatches(rec.editSig, eventSig))) {
-      rec.editSig = "";
-      rec.activeToken = 0;
-      rec.manual = false;
-    }
-    if (clearReqDraft) rec.reqDraftSeq = null;
-    syncRecord(key, rec);
   }
 
   function refreshNeighborsIfNeeded(isCurrent) {
@@ -1328,11 +1342,34 @@ export function createSttController(svc) {
     }
   }
 
-  function replayCachedEvents(detail, { mergedPendingDraftKey = "", recentSavedAppliedKeys = new Set() } = {}) {
+  function replayCachedEvents(
+    detail,
+    { mergedPendingDraftKey = "", recentSavedAppliedKeys = new Set(), reqStartTermSeq = null } = {}
+  ) {
+    if (!entries.size && !terminalCache.size) return;
+    // Error and cancellation events have no payload cache. Their sequence still
+    // takes precedence over an older GET, unless another request has since begun.
+    for (const seg of detail.segments || []) {
+      const key = segKey(seg, detail.name);
+      const rec = entries.get(key);
+      if (!rec) continue;
+      if (reqStartTermSeq !== null && rec.terminalSeq > reqStartTermSeq) {
+        if (rec.activeToken && !rec.startToken) seg.stt_pending = true;
+        else if (!rec.editSig && !rec.startToken) seg.stt_pending = false;
+      } else if (!seg.stt_pending && !rec.editSig && !rec.startToken && rec.activeToken) {
+        rec.activeToken = 0;
+        syncRecord(key, rec);
+      }
+    }
     if (terminalCache.size === 0) return;
     const now = Date.now();
     for (const [k, cached] of [...terminalCache.entries()]) {
-      if (now - cached.ts > RECENT_CACHE_TTL_MS || (cached.batch || cached.ev?.batch) !== detail.name) {
+      if (
+        now - cached.ts > RECENT_CACHE_TTL_MS ||
+        (cached.batch || cached.ev?.batch) !== detail.name ||
+        (cached.ev.status !== "running" && reqStartTermSeq !== null &&
+          cached.terminalSeq != null && cached.terminalSeq <= reqStartTermSeq)
+      ) {
         terminalCache.delete(k);
         continue;
       }
@@ -1344,11 +1381,18 @@ export function createSttController(svc) {
       const sKey = segKey(s);
       const rec = sKey ? entries.get(sKey) : null;
       const targetField = cached.ev.target_field || "text";
+      if (
+        rec?.startToken || rec?.activeToken || rec?.editSig ||
+        (cached.terminalSeq != null && rec?.terminalSeq > cached.terminalSeq)
+      ) {
+        terminalCache.delete(k);
+        continue;
+      }
       const manualSeq = rec?.manualEditSeq || 0;
       const editedAfterEvent = cached.draftSeq != null && manualSeq > cached.draftSeq;
       const blockedByLocalManual =
         Boolean(cached.blockedManual) ||
-        svc.sync.hasManualText(sOrd) ||
+        svc.sync.hasUnsavedTranscriptForOrd(sOrd) ||
         (mergedPendingDraftKey && sKey === mergedPendingDraftKey) ||
         (sKey && recentSavedAppliedKeys.has(sKey)) ||
         editedAfterEvent;
@@ -1357,11 +1401,9 @@ export function createSttController(svc) {
         const localSig = editSignature(svc.rev(s));
         const eventSig = cached.ev.edit_sig ?? cached.ev.audio_sig;
         const sigMatches = editSigMatches(localSig, eventSig);
-        const hasNewerPending = hasNewerPendingEdit(rec, eventSig);
         if (cached.ev.status === "running" && sigMatches) {
           s.stt_pending = true;
-        } else if (cached.ev.status === "done" && !hasNewerPending) {
-          clearMatchingActiveEdit(sKey, rec, eventSig, { clearReqDraft: true });
+        } else if (cached.ev.status === "done") {
           if (sigMatches) {
             const srvRev = state.reviews[String(s.ordinal)];
             const isManualCached = Boolean(cached.manualTrigger) || cached.ev.auto === false;
@@ -1372,8 +1414,7 @@ export function createSttController(svc) {
           } else if (!localSig) {
             s.stt_pending = false;
           }
-        } else if ((cached.ev.status === "cancelled" || cached.ev.status === "error") && !hasNewerPending) {
-          clearMatchingActiveEdit(sKey, rec, eventSig, { clearReqDraft: true });
+        } else if (cached.ev.status === "cancelled" || cached.ev.status === "error") {
           s.stt_pending = false;
         }
       } else if (cached.ev.status === "running" && !s.text) {
@@ -1403,35 +1444,34 @@ export function createSttController(svc) {
       return;
     }
 
-    const evKey = eventKeyOf(ev);
+    const targetField = ev.target_field || "text";
+    const isEditField = targetField === "revised_text" || targetField === "partial_text";
+    const eventSig = ev.edit_sig ?? ev.audio_sig;
+    const evKey = eventKeyOf(ev, state.currentBatch);
     const segIdx = findSegmentIndexForEvent(ev);
-    if (segIdx < 0) {
-      if (isTerminal) recordTerminalEvent(null, ev, evKey);
+    const seg = segIdx < 0 ? null : state.detail.segments[segIdx];
+    const sKey = segKey(seg);
+    const rec = sKey ? entries.get(sKey) : null;
+    const wasManualTrigger = Boolean(rec?.manual) || ev.auto === false;
+    const reqDraftSeq = rec?.reqDraftSeq ?? undefined;
+    if (isTerminal && !recordTerminalEvent(seg, evKey, eventSig, isEditField)) return;
+    if (!seg) {
       cacheTerminalEvent(ev);
       return;
     }
 
-    const seg = state.detail.segments[segIdx];
-    const sKey = segKey(seg);
-    if (isTerminal) recordTerminalEvent(seg, ev, evKey);
-
-    const rec = sKey ? entries.get(sKey) : null;
+    if (!isTerminal && hasNewerPendingEdit(rec, eventSig, isEditField)) return;
     const isCurrent = segIdx === state.currentSegIndex;
-    const targetField = ev.target_field || "text";
-    const isEditField = targetField === "revised_text" || targetField === "partial_text";
-    const eventSig = ev.edit_sig !== undefined && ev.edit_sig !== null ? ev.edit_sig : ev.audio_sig;
 
     if (isEditField) {
       const segOrd = Number(seg.ordinal);
       const curRev = state.reviews[String(seg.ordinal)];
       const localSig = editSignature(curRev);
       const sigMatches = editSigMatches(localSig, eventSig);
-      const hasNewerPending = hasNewerPendingEdit(rec, eventSig);
 
       if (ev.status === "running") {
         if (!sigMatches) return;
         deleteCachedForSeg(seg, seg.ordinal, evKey);
-        seg.stt_pending = true;
         if (sKey) {
           const liveRec = ensureRecord(sKey);
           if (!liveRec.editSig || !editSigMatches(liveRec.editSig, eventSig)) {
@@ -1440,26 +1480,20 @@ export function createSttController(svc) {
           } else if (ev.auto === false && !liveRec.manual) {
             liveRec.manual = true;
           }
-          syncRecord(sKey, liveRec);
         }
+        markRunning(seg);
         return finishLiveEventUi(isCurrent, "stt", "STT 识别中…");
       }
 
       if (ev.status === "cancelled") {
-        if (hasNewerPending) return;
         deleteCachedForSeg(seg, seg.ordinal, evKey);
         seg.stt_pending = false;
-        clearMatchingActiveEdit(sKey, rec, eventSig, { clearReqDraft: sigMatches || !localSig });
         if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) svc.sync.setRevision(ev.review_revision);
         return finishLiveEventUi(isCurrent, !svc.sync.hasSaveTimer() ? "" : null, "就绪");
       }
 
       if (ev.status === "done") {
-        if (hasNewerPending) return;
         seg.stt_pending = false;
-        const wasManualTrigger = Boolean(rec?.manual) || ev.auto === false;
-        const reqDraftSeq = rec?.reqDraftSeq ?? undefined;
-        clearMatchingActiveEdit(sKey, rec, eventSig, { clearReqDraft: sigMatches });
 
         if (!sigMatches) {
           return finishLiveEventUi(isCurrent, !svc.sync.hasSaveTimer() ? "" : null, "就绪");
@@ -1499,36 +1533,22 @@ export function createSttController(svc) {
       }
 
       if (ev.status === "error") {
-        if (hasNewerPending) return;
         deleteCachedForSeg(seg, seg.ordinal, evKey);
-        if (sigMatches) {
-          seg.stt_pending = false;
-          clearMatchingActiveEdit(sKey, rec, eventSig, { clearReqDraft: true });
-          return finishLiveEventUi(isCurrent, "error", "STT 失败");
-        }
-        if (rec?.editSig && (!eventSig || editSigMatches(rec.editSig, eventSig))) {
-          seg.stt_pending = false;
-          clearMatchingActiveEdit(sKey, rec, eventSig);
-          return finishLiveEventUi(false);
-        }
+        seg.stt_pending = false;
+        return finishLiveEventUi(isCurrent && sigMatches, "error", "STT 失败");
       }
       return;
     }
 
     if (ev.status === "running") {
       deleteCachedForSeg(seg, seg.ordinal, evKey);
-      seg.stt_pending = true;
+      markRunning(seg);
       return finishLiveEventUi(isCurrent, "stt", "STT 识别中…");
     }
 
     if (ev.status === "cancelled") {
-      const localSig = editSignature(svc.rev(seg));
-      if (hasNewerPendingEdit(rec, eventSig)) return;
       deleteCachedForSeg(seg, seg.ordinal, evKey);
       seg.stt_pending = false;
-      clearMatchingActiveEdit(sKey, rec, eventSig, {
-        clearReqDraft: !eventSig || editSigMatches(localSig, eventSig) || !localSig,
-      });
       if (Object.prototype.hasOwnProperty.call(ev, "review_revision")) svc.sync.setRevision(ev.review_revision);
       return finishLiveEventUi(isCurrent, !svc.sync.hasSaveTimer() ? "" : null, "就绪");
     }
@@ -1594,9 +1614,11 @@ export function createSttController(svc) {
     reconcileReconnectPending,
     scheduleAutoEdit,
     scheduleAutoRawIfEmpty,
+    rescheduleStalledAutoJobs,
     flushPendingAuto,
     triggerBatchStt,
     handleToolbarClick,
+    getTerminalEventSeq: () => terminalEventSeq,
     replayCachedEvents,
     handleEvent,
     syncButton,
