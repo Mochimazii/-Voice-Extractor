@@ -31,7 +31,7 @@ except ImportError:  # The portable worker may predate the generated release man
     RESOURCE_SHA256 = RESOURCE_URL = ""
 
 APP_VERSION = "1.4.0"
-APP_BUILD = 2026122802
+APP_BUILD = 2026122803
 GITHUB_REPO = "guhechudaisuki/-Voice-Extractor"
 DEFAULT_MANIFEST_URLS: tuple[str, ...] = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/update_manifest.json",
